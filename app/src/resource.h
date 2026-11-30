@@ -21,6 +21,8 @@
 #define IDM_FIT_WINDOW 40041
 #define IDM_ALWAYS_ON_TOP 40042
 #define IDM_SHOW_STATUS 40043
+// View > Mute iPhone sound: silences the PC's speakers only. Recordings keep the sound.
+#define IDM_MUTE_SOUND 40044
 #define IDM_ABOUT 40051
 #define IDM_SETUP_GUIDE 40052
 // Microsoft Store installs in trial (and --selftest-license): Help menu and the unlock panel's button.

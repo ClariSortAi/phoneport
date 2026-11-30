@@ -14,7 +14,7 @@ Commands:
                       default app\build\Release\bin\PhonePort.exe, or the
                       AirWindowsNative.exe a build from before the rename wrote;
                       -ReceiverArgs a,b adds arguments; -NoFrame waits for the window
-                      only (automatic with --selftest-license expired).
+                      only (automatic with --selftest-license expired or overdue).
                       -Clip <file> plays another Annex-B clip (.h265/.hevc = H.265);
                       -NoClip runs without --selftest-video (idle screen; pass a
                       --selftest-* flag in -ReceiverArgs so it stays a self-test).
@@ -253,7 +253,7 @@ switch ($Command) {
         $argList += $ReceiverArgs | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } }
         # A locked receiver (trial over) shows the unlock panel and plays no clip.
         $joined = $ReceiverArgs -join ' '
-        $noFrame = $NoFrame -or $NoClip -or $joined -match '--selftest-license\s+expired\b'
+        $noFrame = $NoFrame -or $NoClip -or $joined -match '--selftest-license\s+(expired|overdue)\b'
         $launchedAt = Get-Date
         if ($Packaged) {
             # The execution alias gives the process package identity; running the exe by

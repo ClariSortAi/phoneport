@@ -2,7 +2,7 @@
 
 `iosctl` brings Claude Code's tap, drag, typing, Home and image-inspection workflow to PhonePort. It uses the existing receiver window for input and its decoded-frame pipe for images. It does not start another Bluetooth controller.
 
-The helper runs on Windows x64 with .NET Framework 4.8. Python is optional. Start PhonePort (formerly AirWindows) from the Start menu or with `phoneport --frames`, pair the intended phone and map Button 2 to Home. Follow [the operating guide](../../CLAUDE-CONTROL.md) for those steps. A ZIP build from before 1.0.0 starts with `Start-AirWindows.cmd` instead.
+The helper runs on Windows x64 with .NET Framework 4.8. Python is optional. Start PhonePort (formerly AirWindows) from the Start menu or with `phoneport --frames`, and pair the intended phone. Receivers older than 1.0.3 also need Button 2 mapped to Home for `home`. Follow [the operating guide](../../CLAUDE-CONTROL.md) for those steps. A ZIP build from before 1.0.0 starts with `Start-AirWindows.cmd` instead.
 
 Use input commands only where your agent environment permits desktop automation through a local CLI. This helper does not override tool restrictions. Observation commands read the phone-only pipe and leave focus alone.
 
@@ -55,9 +55,9 @@ Output is one JSON object per result. `submitted` means Windows accepted the inp
 | `wake` | First in a batch only. Moves the phone's pointer with no button so a still screen sends new frames; fails if none arrive |
 | `tap X Y` | One left-button press and release |
 | `go NAME` | One tap using an explicitly supplied target map |
-| `home` | One right-button pulse; requires Button 2 mapped to Home |
-| `type "text"` | US ASCII, tabs and newlines; up to 1,024 characters |
-| `key enter\|tab\|backspace\|left\|right\|up\|down\|space` | One supported key |
+| `home` | Command+H, which goes Home with no setup on the phone. A receiver older than 1.0.3 gets one right-button pulse instead, which needs Button 2 mapped to Home; the output's `sent` says which (`command+h` or `button2`) and a warning goes to standard error |
+| `type "text"` | 1 to 1,024 characters: US ASCII, tabs and newlines, plus the accented letters and symbols the iPhone's U.S. keyboard types with Option (é, ñ, ü, ç, curly quotes, dashes, € and others; the list is `PhoneKeys.OptionCharacters`). Anything else is refused before input, with the receiver's wording: `Text not sent: "Ж" cannot be typed on the iPhone's U.S. keyboard layout.` |
+| `key NAME` | One key: `enter`, `tab`, `backspace`, `left`, `right`, `up`, `down`, `space`, and from 1.0.3 `escape`, `delete` (forward), `pageup`, `pagedown`. Or a shortcut: the phone's modifiers `cmd`, `shift`, `option`, `ctrl` joined to a key with `+`, for example `cmd+a`, `cmd+shift+z`, `option+left`, `shift+right`. A letter or digit needs a modifier. A receiver older than 1.0.3 refuses shortcuts and the new names, and nothing is sent |
 | `swipe X1 Y1 X2 Y2 [ms]` | Paced list drag; default 400 ms |
 | `flick X1 Y1 X2 Y2 [ms]` | Linear drag and immediate release; default 180 ms |
 | `page left\|right` | One horizontal flick toward the preceding/following page |
@@ -138,9 +138,9 @@ With a ZIP or source build, give the full path to `iosctl.exe` as the command.
 | `phoneport_screenshot` | The phone's picture as JPEG or PNG, with its width, height and age. `x`, `y`, `width` and `height` return one region enlarged for reading. No input, no focus change |
 | `phoneport_tap` | One tap |
 | `phoneport_swipe` | One drag; `flick` makes it fast and straight |
-| `phoneport_type` | US ASCII text, 1 to 1,024 characters, into the focused field |
-| `phoneport_key` | One of enter, tab, backspace, left, right, up, down, space |
-| `phoneport_home` | Home; requires Button 2 mapped to Home |
+| `phoneport_type` | Text, 1 to 1,024 characters, into the focused field; the same characters as `type` |
+| `phoneport_key` | One key or shortcut, as `key NAME` |
+| `phoneport_home` | Home, as `home`: Command+H, or Button 2 on a receiver older than 1.0.3 |
 | `phoneport_batch` | Several input and timing commands in one call. File commands (`shot`, `crop`, `snapshot`) are refused |
 
 What a host should know:
@@ -155,6 +155,8 @@ What a host should know:
 - Pictures go to the host and from there to its model. They can hold private information.
 
 The self-test covers the protocol answers, argument refusal, coordinate conversion and a screenshot read over a real local pipe. It sends no input.
+
+Home and shortcuts go to the video window as the private message `WM_APP + 40` (`0x8028`), which PhonePort 1.0.3 and later handle. `iosctl` first sends it with wParam 0 and no input; the receiver answers `0x50503031`, and an older receiver answers 0. wParam 1 is Home; wParam 2 is one key with lParam = HID usage | modifiers << 8 (Ctrl 1, Shift 2, Option 4, Command 8). Plain keys still go as key messages, so they keep working with older receivers.
 
 Device run, 2026-11-20: all eight tools ran against an iPhone 14 Pro mirrored to the 1.0.1 receiver from the Microsoft Store, in the background, while another program had the keyboard and mouse. The run opened Spotlight, typed a search, pressed Enter, tapped Calculator keys one at a time and in a batch, went Home and paged the Home Screen both ways. A separate Claude Code session that was given the server opened Calculator and worked out 12 × 12 in 21 seconds with four tool calls. A minimized window refused input and sent nothing. During that run a scripted tap and Home landed while the owner was using the mirrored phone by hand, six seconds after his last click. The rule that a front PhonePort window with a person at the PC refuses input was added because of it and then seen to work: with PhonePort in front and the owner's last input 21 seconds old, a command-line `wake` and an MCP key press were both refused and sent nothing. The same phone then mirrored to the 1.0.2 build itself, with a second paired iPhone connected over Bluetooth: PhonePort let go of the other phone, the mirroring one was chosen, and search, typing, Enter, a batch of taps, Home and paging all worked through the MCP server. Not run that day: `--foreground` with PhonePort in front, the held-mouse-button refusal, and landscape.
 

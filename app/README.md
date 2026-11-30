@@ -1,6 +1,6 @@
 # PhonePort application
 
-PhonePort (formerly AirWindows) displays an iPhone, iPad or Mac screen in a Windows window. The native control build also sends mouse and keyboard input to a paired iPhone over Bluetooth. PhonePort is installed from the [Microsoft Store](https://apps.microsoft.com/detail/9N62X9J9KVT8); this guide is for contributors who build and test it. See the [repository overview](https://github.com/ClariSortAi/airwindows) for setup and current test limits.
+PhonePort (formerly AirWindows) displays an iPhone, iPad or Mac screen in a Windows window. The native control build also sends mouse and keyboard input to a paired iPhone over Bluetooth. PhonePort is installed from the [Microsoft Store](https://apps.microsoft.com/detail/9N62X9J9KVT8); this guide is for contributors who build and test it. See the [repository overview](https://github.com/ClariSortAi/phoneport) for setup and current test limits.
 
 The application is a single executable. It uses UxPlay for AirPlay, FFmpeg for decoding, Direct3D 11 for video and WASAPI for audio. The Windows mDNS responder advertises on active physical Ethernet and Wi-Fi interfaces.
 
@@ -66,7 +66,7 @@ The Microsoft Store install keeps its settings (`settings.ini`) and log (`debug.
 | `--selftest-screenshot` | With `--selftest-video`: save one screenshot once the picture is up (not copied to the clipboard) |
 | `--selftest-record <seconds>` | With `--selftest-video`: record for this long once the picture is up |
 | `--selftest-menu` | Write the menu's labels, check marks and grey-outs to the log when command 41200 is posted to the window. In a self-test, Open log folder, the screenshot and recording folders, Open network settings and Help > PhonePort support then write their target to the log instead of opening it |
-| `--selftest-license <trial:N\|expired\|licensed>` | Simulate the Microsoft Store license answer (no Store call, nothing saved). With `trial:N`, command 41201 ends the trial while the window is open. `store` asks the real Store, read-only, in a packaged run |
+| `--selftest-license <trial:N\|expired\|overdue\|licensed>` | Simulate the Microsoft Store license answer (no Store call, nothing saved). `overdue` is a trial the Store still calls active after its end date; it locks. With `trial:N`, command 41201 ends the trial while the window is open. `store` asks the real Store, read-only, in a packaged run |
 | `--selftest-bluetooth none\|no-peripheral\|ready\|probe` | Simulate the launch check of the Bluetooth adapter; `probe` runs the real check. Without it, self-tests skip the check |
 | `--selftest-network public\|private\|mixed\|public-allowed\|unknown` | Simulate the Windows network types and the firewall's answer: all Public and blocked, all Private, one Private and the rest Public, Public with an allow rule, or Public with the firewall unreadable |
 | `--exit-after <seconds>` | Exit after a bounded run; a failure then saves its report without a dialog |
@@ -129,7 +129,8 @@ The source archive contains `app`, its sibling Bluetooth backend, UxPlay, and th
 | `src/capture.cpp`, `src/recorder.cpp` | PNG screenshots; MP4 recording through Media Foundation |
 | `src/app-icon.svg`, `src/app-icon-small.svg` | Icon drawings; `scripts/make-icon.py` renders them into `src/app.ico` (needs Inkscape) |
 | `src/log.cpp`, `src/crash.cpp` | Log file and crash reports |
-| `src/native_control.cpp`, `src/control_queue.h` | Phone identity, focus and action queue |
+| `src/native_control.cpp`, `src/control_queue.h`, `src/backend_status.h` | Phone identity, focus and action queue; the Bluetooth state line for the log |
+| `src/pc_keys.h`, `../native-ble-prototype/key_strokes.h` | What a PC key means on the iPhone; the keystrokes for each character |
 | `../native-ble-prototype` | Windows BLE HID backend |
 
 `compat/msvc` supplies POSIX compatibility for UxPlay without editing its source. Its mutex shim uses zero-initializable SRW locks because UxPlay can lock a mutex without explicitly initializing it.

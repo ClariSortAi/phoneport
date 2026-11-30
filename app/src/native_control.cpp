@@ -1,5 +1,6 @@
 #include "native_control.h"
 #include "native_hid_backend.h"
+#include "backend_status.h"
 #include "phone_pairs.h"
 #include "subscriber_selection.h"
 #include "log.h"
@@ -12,7 +13,16 @@
 #include <sstream>
 #include <iomanip>
 #include <atomic>
-#include <regex>
+
+namespace {
+// Home. Command+H goes Home as soon as the phone is paired; Button 2 goes Home only after
+// the user maps it in AssistiveTouch. If the device test shows Command+H does not go Home,
+// return to Button 2 here: hid.HomeButton(); and the log line says so.
+void SendHome(NativeHidBackend& hid) {
+    hid.PressKey(keys::kH, keys::kCommand);
+    LOGI("[CONTROL] Home submitted as Command+H");
+}
+}
 
 struct NativeControl::Impl {
     mutable std::mutex mutex;
@@ -38,12 +48,22 @@ struct NativeControl::Impl {
     uint64_t inspectAt=0;
     std::string loggedStatus; // last backend status written to the log while pairing
     std::atomic<bool> processing{false};
+    IgnoredLog ignoredLog;    // which ignored inputs get a log line
 
+    // Input that PhonePort ignores or throws away is logged, so a press that did nothing can be traced.
+    void NoteIgnored(ControlKind kind) { // mutex held
+        const auto reason=WhyIgnored(focused,mirror,picture,state.ready);
+        if(ignoredLog.ShouldLog(kind,reason,GetTickCount64()))LOGI("[INPUT] ignored: %s",IgnoredText(reason));
+    }
+    void LogDiscarded() { // mutex held
+        if(queue.Size())LOGI("[INPUT] discarded %zu queued",queue.Size());
+    }
     void RefreshFocus() { // mutex held
         const bool usable = focused && mirror.Live() && picture && state.ready;
         // Taking control again clears an earlier complaint ("Paste rejected...") from the status line.
         if (usable && !queue.Armed()) state.message="Click the mirrored phone to control it; click elsewhere to return";
         if (usable != queue.Armed()) {
+            if (!usable) LogDiscarded();
             queue.Focus(usable);
             if (!usable) stop=true;
         }
@@ -55,6 +75,7 @@ struct NativeControl::Impl {
         wake.notify_one();
     }
     void DropInput() { // mutex held
+        LogDiscarded();
         queue.Focus(false); state.focused=false; stop=true;
     }
     void Close() { // worker only
@@ -89,6 +110,7 @@ struct NativeControl::Impl {
                 action=queue.Pop(GetTickCount64());
                 processing=action.has_value();
                 if(queue.LastFailure()==ControlQueue::Failure::Expired){
+                    LOGW("[INPUT] a queued action expired before it was sent; remaining input was discarded");
                     DropInput();focused=false;state.message="Input stopped: queued action expired. Remaining input was discarded.";doStop=true;
                 }
             }
@@ -134,11 +156,11 @@ struct NativeControl::Impl {
                 }
                 current->Poll();
                 // While control is not ready, log every change in the backend's Bluetooth state
-                // (subscriptions, reads/writes, publication, diagnostics) so pairing is traceable.
+                // (subscriptions, publication, diagnostics) so pairing is traceable. The read and write
+                // counters are left out (backend_status.h): a phone's battery read changed them alone.
                 bool ready; {std::lock_guard<std::mutex> lock(mutex); ready=state.ready;}
                 if (!ready) {
-                    static const std::regex volatileFields(R"re("(discovery_remaining_ms|battery_level|battery_present)":[^,]*,)re");
-                    auto status = std::regex_replace(current->Status(), volatileFields, "");
+                    auto status = StableBackendStatus(current->Status());
                     if (status != loggedStatus) { loggedStatus = status; LOGI("[CONTROL] backend %s", status.c_str()); }
                 }
                 if (current->PublicationStopFailed()) {
@@ -262,8 +284,8 @@ struct NativeControl::Impl {
                         current->Swipe(command.x,start,command.x,start+(command.kind==ControlKind::ScrollUp?7000:-7000)); break;
                     }
                     case ControlKind::Text: current->Type(command.text,false); break;
-                    case ControlKind::Key: current->PressKey(command.key); break;
-                    case ControlKind::Home: current->HomeButton();LOGI("[CONTROL] Button2 pulse submitted; Home requires AssistiveTouch mapping");break;
+                    case ControlKind::Key: current->PressKey(command.key,command.modifiers); break;
+                    case ControlKind::Home: SendHome(*current); break;
                     case ControlKind::Secondary: current->HomeButton(command.x,command.y);LOGI("[CONTROL] Right-click button2 pulse submitted");break;
                     }
                 }
@@ -275,8 +297,9 @@ struct NativeControl::Impl {
                     ? "Bluetooth could not start. Check that Bluetooth is on in Windows, then click Pair Bluetooth."
                     : "Bluetooth action failed. Click the mirror to retry; actions are never replayed.");
             } catch (const std::exception& error) {
+                // The raw text stays in the log; the status bar gets a sentence about what to do.
                 LOGW("[CONTROL] %s",error.what());
-                FailedAction(action,error.what());
+                FailedAction(action,PlainInputFailure(error.what()));
             }
         }
         winrt::uninit_apartment();
@@ -343,22 +366,27 @@ void NativeControl::Invalidate(){
     {std::lock_guard<std::mutex> lock(impl_->mutex);impl_->DropInput();impl_->RefreshFocus();}
     impl_->Cancel();
 }
-void NativeControl::Submit(ControlKind kind,int x,int y,unsigned char key){
+void NativeControl::Submit(ControlKind kind,int x,int y,unsigned char key,unsigned char modifiers){
     bool failed;
-    {std::lock_guard<std::mutex> lock(impl_->mutex);if(!impl_->queue.Armed())return;
-      failed=!impl_->queue.Push({kind,x,y,key},GetTickCount64());
-      if(failed){impl_->DropInput();impl_->focused=false;impl_->state.message="Input stopped: queue capacity exceeded. Remaining input was discarded.";}}
+    {std::lock_guard<std::mutex> lock(impl_->mutex);if(!impl_->queue.Armed()){impl_->NoteIgnored(kind);return;}
+      failed=!impl_->queue.Push({kind,x,y,key,modifiers},GetTickCount64());
+      if(failed){impl_->DropInput();impl_->focused=false;impl_->state.message="Input stopped: queue capacity exceeded. Remaining input was discarded.";
+        LOGW("[INPUT] input queue full: input stopped and the remaining input was discarded");}}
     if(failed)impl_->Cancel();
     impl_->wake.notify_one();
 }
 void NativeControl::SubmitText(std::string text){
     if(text.empty())return;
     bool failed;
-    {std::lock_guard<std::mutex> lock(impl_->mutex);if(!impl_->queue.Armed())return;
+    {std::lock_guard<std::mutex> lock(impl_->mutex);if(!impl_->queue.Armed()){impl_->NoteIgnored(ControlKind::Text);return;}
       ControlAction action{ControlKind::Text};action.text=std::move(text);
       failed=!impl_->queue.Push(std::move(action),GetTickCount64());
-      if(failed){impl_->DropInput();impl_->focused=false;impl_->state.message="Input stopped: text exceeds 1,024 pending characters. Remaining input was discarded.";}}
+      if(failed){impl_->DropInput();impl_->focused=false;impl_->state.message="Input stopped: more than 4,096 characters were waiting to be typed. The rest was discarded.";
+        LOGW("[INPUT] input stopped: more than %zu characters were waiting to be typed; the rest was discarded",kTextLimit);}}
     if(failed)impl_->Cancel();impl_->wake.notify_one();
+}
+void NativeControl::NoteIgnored(ControlKind kind){
+    std::lock_guard<std::mutex> lock(impl_->mutex);impl_->NoteIgnored(kind);
 }
 void NativeControl::RejectInput(const std::string& message){
     {std::lock_guard<std::mutex> lock(impl_->mutex);impl_->DropInput();impl_->focused=false;impl_->state.message=message;}

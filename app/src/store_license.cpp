@@ -71,6 +71,8 @@ using Clock = std::chrono::steady_clock;
 
 constexpr int32_t kNotKnownToStore = static_cast<int32_t>(0x803F6107);
 constexpr std::chrono::seconds kLicenseTimeout{15};
+// How long closing PhonePort waits for the reader thread before leaving it behind.
+constexpr std::chrono::seconds kQuitTimeout{3};
 // After a purchase, the Store's own license can lag behind its purchase answer.
 constexpr int kRereadAfterPurchase[] = {2, 10, 30};
 
@@ -94,6 +96,8 @@ struct Shared {
     bool productReady = false;
     bool closed = false;  // Stop ran: nothing is queued or posted any more
     std::atomic<bool> quitting{false};
+    bool readerDone = false;  // the reader thread left its loop; Stop waits for this, with a limit
+    std::condition_variable done;
 
     void Notify() {
         if (!PostMessageW(window, message, 0, 0)) {
@@ -207,19 +211,21 @@ struct StoreLicense::Impl {
         }
     }
 
-    void PushLicense(const Answer& answer) {
+    // The reader thread's functions take the shared state as an argument and never touch
+    // this object: Stop can leave the thread behind (see there), and it may outlive `this`.
+    static void PushLicense(Shared& state, const Answer& answer) {
         Event event;
         event.type = Event::Type::License;
         event.answer = answer;
-        shared->Push(event);
+        state.Push(event);
     }
 
     // Blocks the reader thread until the read finishes; closing PhonePort cancels it.
     template <typename Operation>
-    bool Wait(const Operation& operation, std::chrono::milliseconds limit) {
+    static bool Wait(Shared& state, const Operation& operation, std::chrono::milliseconds limit) {
         const auto deadline = Clock::now() + limit;
         while (operation.Status() == AsyncStatus::Started) {
-            if (shared->quitting || Clock::now() > deadline) {
+            if (state.quitting || Clock::now() > deadline) {
                 operation.Cancel();
                 return false;
             }
@@ -228,15 +234,15 @@ struct StoreLicense::Impl {
         return true;
     }
 
-    Answer ReadLicense(const StoreContext& context) {
+    static Answer ReadLicense(Shared& state, const StoreContext& context) {
         Answer answer;
         if (!context) {
             return answer;  // the reason was logged when the context failed
         }
         try {
             const auto operation = context.GetAppLicenseAsync();
-            if (!Wait(operation, kLicenseTimeout)) {
-                LOGW("[STORE] GetAppLicenseAsync %s; keeping the last answer", shared->quitting ? "cancelled" : "timed out");
+            if (!Wait(state, operation, kLicenseTimeout)) {
+                LOGW("[STORE] GetAppLicenseAsync %s; keeping the last answer", state.quitting ? "cancelled" : "timed out");
                 return answer;
             }
             const StoreAppLicense license = operation.GetResults();
@@ -263,16 +269,16 @@ struct StoreLicense::Impl {
         return answer;
     }
 
-    void Loop() {
+    // The reader thread. It owns `state`, not the StoreLicense (see PushLicense).
+    static void Loop(const std::shared_ptr<Shared> state) {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         StoreContext context{nullptr};
-        winrt::event_token changed{};
         try {
             context = StoreContext::GetDefault();
             // A desktop app names the window that owns the Store's dialogs before any call.
-            winrt::check_hresult(context.as<::IInitializeWithWindow>()->Initialize(shared->window));
-            const std::shared_ptr<Shared> state = shared;
-            changed = context.OfflineLicensesChanged([state](const StoreContext&, const winrt::Windows::Foundation::IInspectable&) {
+            winrt::check_hresult(context.as<::IInitializeWithWindow>()->Initialize(state->window));
+            context.OfflineLicensesChanged([state](const StoreContext&, const winrt::Windows::Foundation::IInspectable&) {
+                if (state->quitting) return;  // PhonePort is closing; the log may be closed too
                 LOGI("[STORE] the Store reports a license change");
                 state->Enqueue(Task::Refresh);
             });
@@ -283,40 +289,43 @@ struct StoreLicense::Impl {
         for (;;) {
             Task task;
             {
-                std::unique_lock<std::mutex> lock(shared->mutex);
+                std::unique_lock<std::mutex> lock(state->mutex);
                 for (;;) {
-                    if (!shared->tasks.empty()) break;
+                    if (!state->tasks.empty()) break;
                     // A scheduled re-read that is due becomes a task.
                     const auto now = Clock::now();
-                    const auto due = std::find_if(shared->later.begin(), shared->later.end(), [&](auto at) { return at <= now; });
-                    if (due != shared->later.end()) {
-                        shared->later.erase(due);
-                        shared->tasks.push_back(Task::Refresh);
+                    const auto due = std::find_if(state->later.begin(), state->later.end(), [&](auto at) { return at <= now; });
+                    if (due != state->later.end()) {
+                        state->later.erase(due);
+                        state->tasks.push_back(Task::Refresh);
                         break;
                     }
-                    if (shared->later.empty()) {
-                        shared->wake.wait(lock);
+                    if (state->later.empty()) {
+                        state->wake.wait(lock);
                     } else {
-                        shared->wake.wait_until(lock, *std::min_element(shared->later.begin(), shared->later.end()));
+                        state->wake.wait_until(lock, *std::min_element(state->later.begin(), state->later.end()));
                     }
                 }
-                task = shared->tasks.front();
-                shared->tasks.pop_front();
+                task = state->tasks.front();
+                state->tasks.pop_front();
             }
             if (task == Task::Quit) {
                 break;
             }
-            PushLicense(ReadLicense(context));
+            PushLicense(*state, ReadLicense(*state, context));
         }
-        if (context && changed.value != 0) {
-            try {
-                context.OfflineLicensesChanged(changed);
-            } catch (const winrt::hresult_error& error) {
-                LOGW("[STORE] could not unsubscribe from license changes (0x%08lX)", Code(error));
-            }
+        // PhonePort is closing. The Store objects are abandoned, not released, and the event
+        // stays subscribed. Seen 2026-11-30 in a dump of 1.0.2: unsubscribing waited inside
+        // Windows.ApplicationModel.Store for a license notification in flight, and that
+        // notification waited for a lock the unsubscribe held. The window was gone, the
+        // process never ended, and PhonePort could not be opened again. The process ends
+        // right after this; Windows frees what is left.
+        (void)winrt::detach_abi(context);
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->readerDone = true;
         }
-        context = nullptr;
-        winrt::uninit_apartment();
+        state->done.notify_all();
     }
 
     // Window thread: the product is known, open the Store's purchase dialog.
@@ -376,11 +385,11 @@ void StoreLicense::Start(HWND window, UINT message, const std::optional<Answer>&
     if (simulated) {
         s.simulated = true;
         LOGI("[STORE] self-test: simulated license, no Store call");
-        s.PushLicense(*simulated);
+        Impl::PushLicense(*s.shared, *simulated);
         return;
     }
     s.shared->tasks.push_back(Task::Refresh);
-    s.worker = std::thread([&s] { s.Loop(); });
+    s.worker = std::thread([state = s.shared] { Impl::Loop(state); });
 }
 
 bool StoreLicense::Buy() {
@@ -390,7 +399,7 @@ bool StoreLicense::Buy() {
         s.shared->PushPurchase(Purchase::Succeeded);
         Answer bought;
         bought.ok = bought.isActive = bought.fromStore = true;
-        s.PushLicense(bought);
+        Impl::PushLicense(*s.shared, bought);
         return true;
     }
     if (s.buying || !s.worker.joinable()) {
@@ -500,7 +509,7 @@ bool StoreLicense::SimulateExpiry() {
     Answer ended;
     ended.ok = ended.isTrial = ended.fromStore = true;
     ended.isActive = false;
-    s.PushLicense(ended);
+    Impl::PushLicense(*s.shared, ended);
     return true;
 }
 
@@ -565,12 +574,28 @@ void StoreLicense::Stop() {
     s.lookup = nullptr;
     s.request = nullptr;
     s.rateRequest = nullptr;
-    s.purchaseContext = nullptr;
+    // Abandoned, not released, for the reason given at the end of Impl::Loop.
+    (void)winrt::detach_abi(s.purchaseContext);
     if (!s.worker.joinable()) {
         return;
     }
     s.shared->Enqueue(Task::Quit);
-    s.worker.join();
+    // The reader thread leaves its loop within a poll of its wait. It is not waited for
+    // without limit: a thread stuck inside the Store library must not keep a closed PhonePort
+    // alive. A PhonePort that never exits holds the single-instance mutex, so the next start
+    // hands over to a process with no window and nothing appears.
+    bool done = false;
+    {
+        std::unique_lock<std::mutex> lock(s.shared->mutex);
+        done = s.shared->done.wait_for(lock, kQuitTimeout, [&s] { return s.shared->readerDone; });
+    }
+    if (done) {
+        s.worker.join();
+    } else {
+        LOGW("[STORE] the license thread did not stop in %lld s; closing without it",
+             static_cast<long long>(kQuitTimeout.count()));
+        s.worker.detach();
+    }
 }
 
 }  // namespace store_license

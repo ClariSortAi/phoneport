@@ -35,7 +35,8 @@ sealed class McpServer {
         "Work in a loop: call phoneport_screenshot, choose one visible target, act once, then read the picture the action returns before the next step. "+
         "Coordinates are pixels of the newest full screenshot, with 0,0 at the top left. "+
         "Never repeat an action because its result is unclear: look first. A tool that reports an error may still have sent input, and its result says so. "+
-        "Typing needs a text field with a visible cursor and accepts US ASCII only. Home needs AssistiveTouch Button 2 mapped to Home on the iPhone. "+
+        "Typing needs a text field with a visible cursor. It takes US ASCII and the accented letters and symbols the iPhone's U.S. keyboard types with Option, such as \u00E9, \u00F1, \u00FC, \u00E7, curly quotes, dashes and \u20AC; emoji and other scripts are refused. "+
+        "Home sends Command+H, which needs no setup on the iPhone. phoneport_key also presses shortcuts such as cmd+a, cmd+c and cmd+v. "+
         (foreground
             ?"Each input brings the PhonePort window to the front for a moment. If the user is working in another window, Windows refuses and no input is sent: ask the user to click the PhonePort window. "
             :"Input goes to the PhonePort window in the background: the window does not need to be in front, and the PC's pointer and keyboard are not used, so the user can keep working. "+
@@ -151,7 +152,7 @@ sealed class McpServer {
         };
         const string X="pixels from the left edge of the newest full screenshot",Y="pixels from the top edge of the newest full screenshot";
         var format=Field("string","jpeg (default, smaller) or png (exact pixels).");format["enum"]=new[]{"jpeg","png"};
-        var key=Field("string","The key to press.");key["enum"]=new[]{"enter","tab","backspace","left","right","up","down","space"};
+        var key=Field("string","The key to press: "+PhoneKeys.KeyNames+". For a shortcut, join the iPhone's modifier keys (cmd, shift, option, ctrl) and a key with +, for example cmd+a, cmd+shift+z, option+left or shift+right. A letter or digit needs a modifier.");
         var duration=Field("integer","Length of the drag in milliseconds. Default 400, or 180 with flick.");duration["minimum"]=50;duration["maximum"]=900;
         return new List<object>{
             Tool("phoneport_status","PhonePort status",
@@ -174,13 +175,14 @@ sealed class McpServer {
                     {"x2",Field("number","End: "+X+".")},{"y2",Field("number","End: "+Y+".")},
                     {"duration_ms",duration},{"flick",Field("boolean","true for a fast straight drag released at once; false (default) for a paced list drag.")},{"wait_ms",wait()}},"x1","y1","x2","y2"),
             Tool("phoneport_type","Type on the iPhone",
-                "Type text into the text field that has the cursor, then return the picture. Tap the field first and check that a cursor is visible. US ASCII only: letters, digits, punctuation, tab and newline; 1 to 1,024 characters. A newline presses Return.",
+                "Type text into the text field that has the cursor, then return the picture. Tap the field first and check that a cursor is visible. 1 to 1,024 characters: US ASCII letters, digits, punctuation, tab and newline, plus the accented letters and symbols the iPhone's U.S. keyboard types with Option (\u00E1 \u00E8 \u00EA \u00EB \u00F1 \u00E7 \u00DF \u00F8 \u00E6 \u201C \u201D \u2018 \u2019 \u2013 \u2014 \u2026 \u20AC \u00A3 \u00A9 \u00B0 and others). Emoji and other scripts are refused and nothing is typed. A newline presses Return.",
                 false,new Dictionary<string,object>{{"text",Field("string","The text to type.")},{"wait_ms",wait()}},"text"),
             Tool("phoneport_key","Press a key on the iPhone",
-                "Press one key, then return the picture. With no text field focused, space and enter activate the focused control.",
+                "Press one key or shortcut, then return the picture. With no text field focused, space and enter activate the focused control. cmd+a selects all, cmd+c copies, cmd+v pastes the iPhone's clipboard, cmd+z undoes, option+left and option+right move by word, cmd+space opens Search. "+
+                "Shortcuts and the keys escape, delete, pageup and pagedown need PhonePort 1.0.3 or later; an older receiver refuses them and nothing is sent.",
                 false,new Dictionary<string,object>{{"key",key},{"wait_ms",wait()}},"key"),
             Tool("phoneport_home","Go to the Home Screen",
-                "Go to the iPhone's Home Screen, then return the picture. Needs AssistiveTouch Button 2 mapped to Home on the iPhone, a one-time setup; if the picture does not change, that mapping is missing.",
+                "Go to the iPhone's Home Screen, then return the picture. Sends Command+H, which needs no setup on the iPhone. A PhonePort receiver older than 1.0.3 gets Button 2 instead, which goes Home only after Button 2 is mapped to Home in AssistiveTouch; the result's warning says when that happened.",
                 false,new Dictionary<string,object>{{"wait_ms",wait()}}),
             Tool("phoneport_batch","Run several inputs",
                 "Run several commands in one call when the sequence is already known, then return the picture. Separate commands with semicolons: tap X Y; swipe X1 Y1 X2 Y2 [ms]; flick X1 Y1 X2 Y2 [ms]; page left|right; type \"text\"; key NAME; home; wait MS; settle [ms]; changed; hold MS; down X Y; move X Y; up X Y. "+
@@ -384,8 +386,7 @@ sealed class McpServer {
                 duration=(int)Optional(a,"duration_ms",flick?180:400,50,900);break;
             case "phoneport_type":
                 text=Text(a,"text").Replace("\r\n","\n").Replace('\r','\n');
-                if(text.Length==0 || text.Length>1024 || text.Any(ch=>ch!='\t' && ch!='\n' && (ch<32 || ch>126)))
-                    throw new ArgumentException("text accepts 1 to 1,024 US ASCII characters, tab and newline. Nothing was typed.");
+                PhoneKeys.CheckText(text," Nothing was typed.");
                 break;
             case "phoneport_key":text=Text(a,"key");Plan.Key(text);break;
             case "phoneport_batch":

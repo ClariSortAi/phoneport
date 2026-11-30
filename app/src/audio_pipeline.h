@@ -25,12 +25,15 @@ public:
     void Flush();
     void StopPlayback();
     void SetGain(double gain);
+    // The user's mute (View > Mute iPhone sound). It is applied where the speakers are fed, on top
+    // of the sender's volume, which is remembered: unmuting plays at the volume the sender last set.
+    void SetMuted(bool muted);
 
     double BufferedMs() const;
     std::string CodecName() const;
 
     // While `recorder` is recording it also receives the decoded audio, before
-    // the sender's volume is applied. Null detaches.
+    // the sender's volume and the mute are applied. Null detaches.
     void SetRecorder(Recorder* recorder);
 
     // Diagnostics used by --selftest: opens each decoder with the codec

@@ -2,7 +2,7 @@
 
 PhonePort was called AirWindows until 0.3.1-rc.5. Some identifiers keep the old name on purpose; see [Kept names](#kept-names-do-not-rename) before renaming anything.
 
-For a new installation, follow [FOR-AGENTS.md](FOR-AGENTS.md). It covers download, pairing, Home setup, frame capture and the final agent-operated test. Handle PC work and ask the user for one phone action at a time.
+For a new installation, follow [FOR-AGENTS.md](FOR-AGENTS.md). It covers download, pairing, Home, frame capture and the final agent-operated test. Handle PC work and ask the user for one phone action at a time.
 
 For an existing setup, read [the operating guide](app/CLAUDE-CONTROL.md). Reuse the intended receiver, observe the current screen, act once and verify the result. Follow your desktop tool's restrictions. Keep phone captures and device identifiers in a local, untracked folder.
 
@@ -19,7 +19,7 @@ In a source checkout, run these before pushing (CI runs the same on Windows):
 - `python scripts/check-repository.py`
 - `./app/tools/iosctl/build.ps1`, then `./app/build/Release/bin/iosctl.exe --self-test`
 - For receiver or backend changes: `./app/scripts/build.ps1 -Target AirWindowsNative` (writes `PhonePort.exe`), `-Target FrameServerCheck` and `-Target MdnsRefreshCheck`, then run `./app/build/Release/bin/FrameServerCheck.exe` and `./app/build/Release/bin/MdnsRefreshCheck.exe`
-- For changes to Microsoft Store licensing (`app/src/license_state.*`, `app/src/store_license.*`, `app/src/rating.h`, the unlock panel, Help > Buy PhonePort, Help > Rate PhonePort): `./app/scripts/build.ps1 -Target LicenseCheck`, then run `./app/build/Release/bin/LicenseCheck.exe`. Check each UI state with `--selftest-license trial:<1-365>`, `expired` or `licensed`: it simulates the Store's answer for that run only, makes no Store call and saves nothing. Without it, only a packaged (MSIX) run asks the Store; source builds and the ZIP never do.
+- For changes to Microsoft Store licensing (`app/src/license_state.*`, `app/src/store_license.*`, `app/src/rating.h`, the unlock panel, Help > Buy PhonePort, Help > Rate PhonePort): `./app/scripts/build.ps1 -Target LicenseCheck`, then run `./app/build/Release/bin/LicenseCheck.exe`. Check each UI state with `--selftest-license trial:<1-365>`, `expired`, `overdue` or `licensed`: it simulates the Store's answer for that run only, makes no Store call and saves nothing. Without it, only a packaged (MSIX) run asks the Store; source builds and the ZIP never do.
 - For changes to `app/src/recorder.cpp`: `./app/scripts/build.ps1 -Target RecorderCheck`, then run `./app/build/Release/bin/RecorderCheck.exe` (local only; CI does not run it). It prints `SKIP` and exits 0 on a PC without an H.264 encoder.
 - For window, capture or menu changes: run the receiver on a clip with `--selftest-video <clip.h264> --selftest-screenshot --selftest-record 4 --capture-dir <new folder> --exit-after 10` and check the `[CAPTURE]` and `[RECORD]` log lines and the two files. Make a clip with `ffmpeg -f lavfi -i testsrc2=size=1170x2532:rate=30 -t 2 -c:v libx264 -pix_fmt yuv420p -bsf:v h264_mp4toannexb -f h264 clip.h264`.
 - When the icon drawing changes: edit `app/src/app-icon.svg` and `app/src/app-icon-small.svg`, run `python app/scripts/make-icon.py` (needs Inkscape 1.x), then touch `app/src/app.rc` so the next build embeds the new `app.ico`.
@@ -30,6 +30,8 @@ In a source checkout, run these before pushing (CI runs the same on Windows):
 - Self-test flags for these states (each makes the run a self-test; none is saved):
   - `--selftest-bluetooth none|no-peripheral|ready` simulates the launch check of the Bluetooth adapter; `probe` runs the real, read-only check. Without the flag a self-test skips the check.
   - `--selftest-network public|private|mixed|public-allowed|unknown` simulates the network types and the firewall answer: `public` every network Public and blocked (hard warning, step 1 unfinished), `private` every network Private and allowed, `mixed` one Private and allowed and the rest Public and blocked (conditional note), `public-allowed` Public but an allow rule covers it (no notice), `unknown` Public with the firewall unreadable (conditional note).
+  - `overdue` is what the Store was seen to answer on 2026-11-30: active, trial, end date passed. PhonePort locks a trial one hour after its end date whatever the Store's active flag says (`kTrialGrace` in `app/src/license_state.h`). Do not make the lock wait for the Store's flag again.
+  - Closing PhonePort abandons the Store objects without releasing them and waits at most 3 s for the license thread (`store_license.cpp`). Do not add an unsubscribe or a release at close: 1.0.2 hung there inside the Store library and could not be opened again.
   - `--selftest-license store` asks the real Store, read-only, in a packaged self-test. Do not post Buy in that mode: it opens the real purchase dialog.
   - With `--selftest-license <trial:N>`, posting command 41201 (`driver.ps1 cmd expire`) ends the simulated trial while the receiver runs; `cmd buy` then unlocks it.
   - `--selftest-rating 0|1|2|3|shown` starts the rating line's state from that value (mirror sessions with Bluetooth control used, or already shown) instead of `RateControlSessions`/`RateNudgeShown` in `settings.ini`. Combine it with `--selftest-license trial:<N>` or `licensed`: Help > Rate PhonePort… appears, and `3` shows the one-time status bar line. In any self-test, Rate PhonePort (`driver.ps1 cmd rate`) only logs `[RATING] self-test: no Store call`; it never opens the Store's rating dialog or review page.
@@ -61,7 +63,7 @@ Releases ship only through the Microsoft Store (7-day free trial, then a one-tim
 - Store package, exactly (version `x.y.z.0` comes from the exe):
 
   ```powershell
-  ./app/scripts/package-msix.ps1 -IdentityName GraniteAi.PhonePort -Publisher "CN=ADD31893-C52D-47EF-A312-6374403B019C" -PublisherDisplayName "GraniteAi" -SourceUrl https://github.com/ClariSortAi/airwindows/tree/v<version> -OutDir app\dist\store-<version>
+  ./app/scripts/package-msix.ps1 -IdentityName GraniteAi.PhonePort -Publisher "CN=ADD31893-C52D-47EF-A312-6374403B019C" -PublisherDisplayName "GraniteAi" -SourceUrl https://github.com/ClariSortAi/phoneport/tree/v<version> -OutDir app\dist\store-<version>
   ```
 
 - Never `-Register` a package with the real identity on a dev PC; the identity belongs to the Store install. Check it by unpacking: `makeappx unpack /p <msix> /d <scratch dir>` and read `AppxManifest.xml`.
@@ -82,5 +84,5 @@ The product is PhonePort everywhere a user reads it. These identifiers keep the 
 - Build names: CMake `project(AirWindows ...)`, targets `AirWindowsNative` (its `OUTPUT_NAME` is `PhonePort`) and `AirWindows` (a twin of the same program that nothing ships), `AIRWINDOWS_*` variables and macros, `AIRWINDOWS-UPSTREAM-COMMIT.txt`, `airwindows_recvfrom`, the Win32 assembly names in `app.manifest` and `iosctl.manifest`.
 - Files and modules other tools import or call: `app/scripts/airwindows_frames.py`, `observe-phone.py`, `iosctl`, the skill folder `.claude/skills/run-airwindows`, its work folder `.local/run-airwindows`, the variable `AIRWINDOWS_DRIVER_EXE`.
 - MSIX probe names: `GraniteAi.AirWindows.Probe`, `AirWindowsProbe*`. (The receiver's `Application Id` is `PhonePort`; once the Store publishes 1.0.0 it must never change, because it is part of the app's user model ID.)
-- Every URL with `github.com/ClariSortAi/airwindows` and every published release asset name, for example `AirWindows-0.3.1-rc.5-win-x64.zip` and the `Start-AirWindows.cmd` and `AirWindowsNative.exe` inside it. New releases are named `PhonePort-<version>-...`.
+- The repository is `github.com/ClariSortAi/phoneport` from 1.0.3; GitHub redirects the old address. Keep every `github.com/ClariSortAi/airwindows` URL that text about an older release cites, and every published release asset name, for example `AirWindows-0.3.1-rc.5-win-x64.zip` and the `Start-AirWindows.cmd` and `AirWindowsNative.exe` inside it. New releases are named `PhonePort-<version>-...`.
 - Released entries in `app/CHANGELOG.md`, `provenance/`, git history and everything under `airdrop-native/`.

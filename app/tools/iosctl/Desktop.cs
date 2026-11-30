@@ -40,13 +40,23 @@ sealed class Desktop : IDisposable {
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll",SetLastError=true)] static extern uint SendInput(uint count,Input[] inputs,int size);
-    [DllImport("user32.dll",SetLastError=true)] static extern bool PostMessage(IntPtr window,uint message,IntPtr wParam,IntPtr lParam);
+    // The wide entry points, by name. Without CharSet the runtime binds PostMessageA, and Windows then
+    // converts a posted character from the ANSI code page: every character above U+00FF (the euro sign,
+    // curly quotes, dashes) reached PhonePort as a different character and the text was refused.
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,EntryPoint="PostMessageW",SetLastError=true)] static extern bool PostMessage(IntPtr window,uint message,IntPtr wParam,IntPtr lParam);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,EntryPoint="SendMessageTimeoutW",SetLastError=true)] static extern IntPtr SendMessageTimeout(IntPtr window,uint message,IntPtr wParam,IntPtr lParam,uint flags,uint timeout,out IntPtr result);
     [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from,uint to,bool attach);
     [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr window);
     [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
     internal const uint MoveFlag=1,LeftDown=2,LeftUp=4,RightDown=8,RightUp=16;
     const uint KeyUp=2,Unicode=4;
     const uint CharMessage=0x0102,KeyDownMessage=0x0100,KeyUpMessage=0x0101;
+    // PhonePort 1.0.3 and later take Home and key shortcuts as this message on the video window
+    // (WM_APP + 40; main.cpp). wParam 0 asks, and the receiver answers InputReply; an older one
+    // answers 0. wParam 1 is Home; 2 is a key, lParam = HID usage | modifiers << 8.
+    internal const uint InputMessage=0x8000+40;
+    internal const long InputReply=0x50503031;
+    bool? takesInput;
     readonly Process process;
     readonly long started;
     readonly IntPtr main,video,previous;
@@ -283,6 +293,34 @@ sealed class Desktop : IDisposable {
         }
     }
     internal void Press(ushort vk) { Key(vk,0,0); }
+    // Whether this receiver takes InputMessage. Asked once, with no input in it.
+    bool TakesInput() {
+        if(takesInput.HasValue)return takesInput.Value;
+        IntPtr result;
+        // 0x22: SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT.
+        if(SendMessageTimeout(video,InputMessage,IntPtr.Zero,IntPtr.Zero,0x22,1000,out result)==IntPtr.Zero) {
+            int code=Marshal.GetLastWin32Error();
+            if(code!=0)throw new Win32Exception(code,"PhonePort did not answer; no input was sent");
+            takesInput=false;
+        } else takesInput=result.ToInt64()==InputReply;
+        return takesInput.Value;
+    }
+    // A key with modifiers, or a key only PhonePort 1.0.3 names (escape, delete, page up and down).
+    internal void Shortcut(byte usage,byte modifiers) {
+        Guard(true);
+        if(!TakesInput())throw new InvalidOperationException("This PhonePort is older than 1.0.3 and takes no key shortcuts or escape, delete, pageup and pagedown from iosctl; nothing was sent. Update PhonePort.");
+        Post(InputMessage,new IntPtr(2),new IntPtr(usage|(modifiers<<8)));
+    }
+    // Home: Command+H in PhonePort 1.0.3 and later, which needs no setup on the iPhone. An older
+    // receiver gets the right-button press it always had, which goes Home only after Button 2
+    // is mapped to Home. True when Command+H went.
+    internal bool Home(double x,double y) {
+        if(!background && ReceiverFocus()!=video)SetReceiverFocus(video); // background: Prepare has already done it
+        if(!TakesInput()) { Tap(x,y,true);return false; }
+        Guard(true);
+        Post(InputMessage,new IntPtr(1),IntPtr.Zero);
+        return true;
+    }
     void ReleaseKey() {
         if(!heldKey.HasValue)return;
         var key=heldKey.Value;key.flags|=KeyUp;Emit(new Input{type=1,keyboard=key});heldKey=null;

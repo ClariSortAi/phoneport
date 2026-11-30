@@ -33,8 +33,11 @@ public:
     void AwaitPicture(uint64_t generation);
     void Invalidate();
     void Sender(const std::string& identity);
-    void Submit(ControlKind kind, int x=0, int y=0, unsigned char key=0);
+    void Submit(ControlKind kind, int x=0, int y=0, unsigned char key=0, unsigned char modifiers=0);
     void SubmitText(std::string text);
+    // Logs why a press, key or text that the caller found control not ready for is being ignored.
+    // Submit and SubmitText do this themselves; this is for a caller that checks State() first.
+    void NoteIgnored(ControlKind kind);
     void RejectInput(const std::string& message);
     NativeControlState State() const;
 private:

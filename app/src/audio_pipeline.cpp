@@ -185,7 +185,8 @@ struct AudioPipeline::Impl {
     bool primed = false;
     unsigned overflowTrims = 0;
 
-    std::atomic<float> gain{1.0f};
+    std::atomic<float> gain{1.0f};   // the sender's volume; kept while muted, so unmuting restores it
+    std::atomic<bool> muted{false};  // the user's mute: silences the speakers only, never the recorder
     std::atomic<bool> stop{false};
     std::atomic<Recorder*> recorder{nullptr};
     DefaultDeviceWatcher deviceWatcher;  // declared before the thread that registers it
@@ -353,6 +354,10 @@ void AudioPipeline::SetGain(double gain) {
     impl_->gain = static_cast<float>(gain);
 }
 
+void AudioPipeline::SetMuted(bool muted) {
+    impl_->muted = muted;
+}
+
 void AudioPipeline::SetRecorder(Recorder* recorder) {
     impl_->recorder = recorder;
 }
@@ -469,7 +474,9 @@ size_t AudioPipeline::Impl::Dequeue(float* out, size_t count) {
     size_t take = 0;
     if (primed) {
         take = frames < count ? frames : count;
-        const float g = gain.load();
+        // Muted frames are still taken from the buffer, so the sound is not late when it comes back.
+        // The recorder got these samples in Enqueue, before this point.
+        const float g = muted.load() ? 0.0f : gain.load();
         for (size_t i = 0; i < take; ++i) {
             out[i * kChannels] = ring[readPos * kChannels] * g;
             out[i * kChannels + 1] = ring[readPos * kChannels + 1] * g;

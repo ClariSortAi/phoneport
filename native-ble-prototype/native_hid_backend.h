@@ -34,16 +34,16 @@ public:
     void KeepPublishedWhileBound(bool keep); // GUI connected mode; CLI defaults false
     void SetActionGuard(std::function<bool()> guard); // checks queued action lease before each send
     void CancelInput();               // thread safe; no Bluetooth calls or waits
-    void PressKey(unsigned char usage); // Enter, Tab, Backspace and arrows
+    void PressKey(unsigned char usage, unsigned char modifiers = 0); // one key or shortcut (key_strokes.h), then release
     void Move(int dx, int dy);
     void Point(int x, int y);          // absolute 0..32767; report3, no button press
     void Tap(int x, int y);            // atomic absolute position, relative press/release
     void TapAbsolute(int x, int y);    // diagnostic: same-coordinate absolute buttons only
     void Pointer(int x, int y, bool down, bool transition); // focused GUI gesture; caller bounds hold and releases
     void Swipe(int x, int y, int endX, int endY); // bounded absolute-button drag
-    void HomeButton(int x=-1,int y=-1); // button2 at optional absolute XY; user maps it to Home
+    void HomeButton(int x=-1,int y=-1); // button2 at optional absolute XY (right-click); Home only if the user maps it
     void Click();
-    void Type(const std::string& text, bool releaseAll=true); // US ASCII, 1..80 chars, bounded two seconds
+    void Type(const std::string& text, bool releaseAll=true); // UTF-8 the U.S. layout types (key_strokes.h), 1..80 keystrokes, bounded two seconds
     void Stop();                       // cancel input and send release reports
     void Shutdown();                    // Stop, stop advertising, unregister events
 private:

@@ -3,7 +3,7 @@ PhonePort
 
 Mirror an iPhone on Windows and control it with the PC's mouse and keyboard.
 PhonePort was called AirWindows before; only the name changed.
-Source and documentation: https://github.com/ClariSortAi/airwindows
+Source and documentation: https://github.com/ClariSortAi/phoneport
 
 Double-click Start-PhonePort.cmd. It starts the receiver with frame access
 enabled for desktop agents. Manual use needs no Python or build tools.
@@ -15,19 +15,23 @@ the steps below and ticks each one off as it happens. Reopen it any time
 from Menu > Help > Setup guide.
 
 For input, enable AssistiveTouch on the iPhone. Click the phone button at
-the left of the button row (it reads Pair Bluetooth), pair the PC from the
-phone's main Settings > Bluetooth screen, then click the phone button
-again and choose your phone. Its dot turns green when it is connected.
+the left of the button row (it reads Pair Bluetooth at first), pair the PC
+from the phone's main Settings > Bluetooth screen, then click the phone
+button again and choose your phone. Its dot turns green when connected.
 
 Click inside the phone picture to control it. Click another Windows app
-to return focus to the PC. Text input supports US ASCII. Ctrl+V accepts
-up to 1,024 ASCII characters. Unicode and general shortcuts are unsupported.
+to return focus to the PC. Ctrl works as the phone's Command key
+(Ctrl+C, Ctrl+A, Ctrl+Z, Ctrl+Space for Search). Typing and Ctrl+V take
+US ASCII plus the accented letters and symbols the iPhone's U.S. keyboard
+types with Option, up to 4,096 characters per paste. Emoji and other
+scripts are refused. Ctrl+Shift+V pastes the phone's own clipboard.
 
-For Home, open AssistiveTouch > Devices > your PC > Customize Additional
-Buttons. Click Home in PhonePort, then assign the detected Button 2 to
-Home on the phone. Right-click inside the phone picture invokes the same
-assigned action. Right-click outside the picture, the Menu button or the
-Alt key opens the PhonePort menu.
+The Home button sends Command+H and needs no setup on the phone.
+Right-click inside the phone picture sends Button 2. To make it go Home
+too, open AssistiveTouch > Pointer Devices > Devices > your PC >
+Customize Additional Buttons, right-click the picture, then assign the
+detected Button 2 to Home on the phone. Right-click outside the picture,
+the Menu button or the Alt key opens the PhonePort menu.
 
 Screenshot (F8) saves the phone's picture as a PNG in Pictures\PhonePort
 and copies it to the clipboard. Record (F9) saves an MP4 with the phone's

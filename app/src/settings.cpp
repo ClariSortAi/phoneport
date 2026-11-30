@@ -181,6 +181,7 @@ void Settings::Load() {
     showStatus = ReadInt(path, L"AirPlay_ShowStatus", 0) != 0;
     alwaysOnTop = ReadInt(path, L"AlwaysOnTop", 0) != 0;
     allowH265 = ReadInt(path, L"AllowH265", 1) != 0;
+    muteSound = ReadInt(path, L"MuteSound", 0) != 0;
     macAddress = WideToUtf8(ReadString(path, L"MacAddress", L""));
     controlPhone = WideToUtf8(ReadString(path, L"NativeControlPhone", L""));
     if(controlPhone.size()!=16 || controlPhone.find_first_not_of("0123456789abcdef")!=std::string::npos)controlPhone.clear();
@@ -209,6 +210,7 @@ void Settings::Save() const {
     WriteString(path, L"AirPlay_ShowStatus", showStatus ? L"1" : L"0");
     WriteString(path, L"AlwaysOnTop", alwaysOnTop ? L"1" : L"0");
     WriteString(path, L"AllowH265", allowH265 ? L"1" : L"0");
+    WriteString(path, L"MuteSound", muteSound ? L"1" : L"0");
     WriteString(path, L"MacAddress", Utf8ToWide(macAddress));
     WriteString(path, L"NativeControlPhone", Utf8ToWide(controlPhone));
     WriteString(path, L"NativeControlSender", Utf8ToWide(controlSender));

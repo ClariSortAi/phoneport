@@ -4,6 +4,7 @@
 #include "absolute_buttons.h"
 #include "subscriber_selection.h"
 #include "peer_state.h"
+#include "key_strokes.h"
 #include <windows.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -64,22 +65,12 @@ std::string Fingerprint(const hstring& id) {
     std::ostringstream out; out << std::hex << std::setfill('0') << std::setw(16) << hash;
     return out.str();
 }
-Bytes KeyReport(unsigned char c) {
-    uint8_t key = 0, shift = 0;
-    if (c >= 'a' && c <= 'z') key = c - 'a' + 4;
-    else if (c >= 'A' && c <= 'Z') { key = c - 'A' + 4; shift = 2; }
-    else {
-        const std::string digits = "1234567890", shifted = "!@#$%^&*()_+{}|:\"~<>?";
-        const std::string normal = "\n\t -=[]\\;'`,./";
-        const uint8_t normalCodes[] = {40,43,44,45,46,47,48,49,51,52,53,54,55,56};
-        const uint8_t shiftedCodes[] = {30,31,32,33,34,35,36,37,38,39,45,46,47,48,49,51,52,53,54,55,56};
-        auto position = digits.find(static_cast<char>(c));
-        if (position != std::string::npos) key = static_cast<uint8_t>(position + 30);
-        else if ((position = normal.find(static_cast<char>(c))) != std::string::npos) key = normalCodes[position];
-        else if ((position = shifted.find(static_cast<char>(c))) != std::string::npos) { key = shiftedCodes[position]; shift = 2; }
-        else throw std::invalid_argument("Only printable US ASCII, tab and newline are supported");
-    }
-    return {shift,0,key,0,0,0,0,0};
+// Keys a single press may carry: letters and digits (with a modifier they are shortcuts),
+// Enter, Escape, Backspace, Tab, Space, Page Up, forward Delete, Page Down and the arrows.
+bool PressableUsage(uint8_t usage) {
+    return (usage >= keys::kA && usage <= keys::k0) || (usage >= keys::kEnter && usage <= keys::kSpace) ||
+           usage == keys::kPageUp || usage == keys::kDelete || usage == keys::kPageDown ||
+           (usage >= keys::kRight && usage <= keys::kUp);
 }
 }
 
@@ -623,7 +614,7 @@ void NativeHidBackend::Click() {
 void NativeHidBackend::Point(int x, int y) {
     impl_->BeginAction();
     try {
-        if (x < 0 || x > 32767 || y < 0 || y > 32767) throw std::invalid_argument("Point coordinates are0..32767");
+        if (x < 0 || x > 32767 || y < 0 || y > 32767) throw std::invalid_argument("Point coordinates are 0..32767");
         impl_->Send("absolute",{0,static_cast<uint8_t>(x),static_cast<uint8_t>(x>>8),static_cast<uint8_t>(y),static_cast<uint8_t>(y>>8)});
     } catch (...) { Stop(); throw; }
     // Releases only keyboard/relative buttons. A zero absolute report would warp the pointer.
@@ -719,24 +710,27 @@ void NativeHidBackend::HomeButton(int x,int y) {
     } catch (...) { Stop(); throw; }
     Stop();
 }
-void NativeHidBackend::PressKey(unsigned char usage) {
+void NativeHidBackend::PressKey(unsigned char usage, unsigned char modifiers) {
     impl_->BeginAction();
     try {
-        if (usage != 40 && usage != 42 && usage != 43 && (usage < 79 || usage > 82))
-            throw std::invalid_argument("Unsupported focused-window key");
-        impl_->Send("keyboard",{0,0,usage,0,0,0,0,0});
+        if (!PressableUsage(usage)) throw std::invalid_argument("Unsupported focused-window key");
+        if (modifiers & ~keys::kModifierMask) throw std::invalid_argument("Unsupported key modifier");
+        for (const auto& report : keys::ShortcutReports({modifiers,usage})) impl_->Send("keyboard",report);
     } catch (...) { Stop(); throw; }
     Stop();
 }
 void NativeHidBackend::Type(const std::string& text,bool releaseAll) {
     impl_->BeginAction();
     try {
-        if (text.empty() || text.size() > 80) throw std::invalid_argument("Type accepts 1..80 US ASCII characters");
-        std::vector<Bytes> reports;
-        for (unsigned char c : text) reports.push_back(KeyReport(c));
-        for (auto& report : reports) { impl_->Send("keyboard",report); impl_->Send("keyboard",Bytes(8)); }
+        // Check every character before the first report, so text is never cut short by one
+        // that cannot be typed.
+        std::vector<keys::Stroke> strokes;
+        for (char32_t c : keys::DecodeUtf8(text))
+            if (!keys::CharStrokes(c,strokes)) throw std::invalid_argument(keys::RefusalMessage(c));
+        if (strokes.empty() || strokes.size() > 80) throw std::invalid_argument("Type accepts 1..80 keystrokes");
+        for (const auto& report : keys::TypingReports(strokes)) impl_->Send("keyboard",report);
     } catch (...) { Stop(); throw; }
-    if(releaseAll)Stop(); // every character already sent its keyboard-up report
+    if(releaseAll)Stop(); // every keystroke already sent its keyboard-up report
 }
 void NativeHidBackend::Stop() {
     auto& s = *impl_;

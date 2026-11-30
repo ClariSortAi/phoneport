@@ -53,7 +53,13 @@ State Tracker::Current(int64_t now) const {
         full.kind = Kind::Full;
         return full;
     }
-    return Map(*last, now);
+    State state = Map(*last, now);
+    if (state.kind == Kind::Trial && last->expires > 0 && last->expires < kNoExpiry &&
+        now >= last->expires + kTrialGrace) {
+        state = State{};
+        state.kind = Kind::Inactive;  // the Store's own end date, not its active flag, ends the trial
+    }
+    return state;
 }
 
 bool Tracker::TakeExpiryCheck(int64_t now) {
@@ -89,6 +95,12 @@ std::optional<Answer> ParseSelfTest(const std::wstring& value, int64_t now) {
         return answer;
     }
     if (value == L"expired") {
+        answer.isTrial = true;
+        answer.expires = now - kDay;
+        return answer;
+    }
+    if (value == L"overdue") {
+        answer.isActive = true;
         answer.isTrial = true;
         answer.expires = now - kDay;
         return answer;

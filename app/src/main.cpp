@@ -43,6 +43,7 @@
 #include "version.h"
 #include "video_pipeline.h"
 #include "native_control.h"
+#include "pc_keys.h"
 
 namespace {
 
@@ -87,6 +88,11 @@ constexpr UINT kLicenseWaitMs = 20000;
 constexpr UINT_PTR kLicenseTickTimer = 9;      // recounts trial days; asks the Store once the trial's date passes
 constexpr UINT kLicenseTickMs = 60000;
 constexpr UINT WM_APP_ADAPTER = WM_APP + 22;   // wParam: bluetooth_check::Adapter, from the launch check
+// iosctl's Home and keyboard shortcuts, posted to the video window (from 1.0.3). wParam 0 asks
+// whether this receiver takes them and returns kIosctlInputReply (an older receiver returns 0);
+// 1 is Home; 2 is one key press with lParam = HID usage | modifiers << 8 (key_strokes.h).
+constexpr UINT WM_APP_IOSCTL_INPUT = WM_APP + 40;
+constexpr LRESULT kIosctlInputReply = 0x50503031;  // "PP01"
 constexpr UINT_PTR kAdapterTimer = 8;          // starts the launch check once the window is up
 constexpr UINT kAdapterDelayMs = 1500;
 constexpr ULONGLONG kNetworkPollMs = 3000;     // how often the network type is read again
@@ -165,6 +171,7 @@ struct App {
     ULONGLONG toastUntil = 0;
     std::wstring statusDetail;        // right side of the status bar: stream details
     std::wstring statusClock;         // and the recording clock
+    std::wstring statusMute;          // "PC sound muted" while View > Mute iPhone sound is on
     std::wstring captureDir;          // --capture-dir
     ULONGLONG recordStarted = 0;
     bool recording = false;
@@ -200,6 +207,7 @@ struct App {
     std::string controlPhoneOverride;
     bool controlDragging=false;
     WheelSteps wheel;
+    wchar_t pendingSurrogate=0;  // the first half of a character WM_CHAR sends in two
 
     // Microsoft Store license. Only a packaged run (installed from MSIX) or a run with
     // --selftest-license asks; every other run stays NotStore and shows nothing.
@@ -218,7 +226,7 @@ struct App {
     HWND controlBuy = nullptr;     // on the unlock panel
     std::wstring statusLicense;    // right end of the status bar: "Trial: 5 days left"
     bool selfTestLicenseGiven = false;
-    std::wstring selfTestLicense;  // --selftest-license <trial:N|expired|licensed>
+    std::wstring selfTestLicense;  // --selftest-license <trial:N|expired|overdue|licensed>
     // Help > Rate PhonePort… and its one-time status bar line (rating.h).
     rating::Nudge rateNudge;       // from settings.ini, or --selftest-rating
     ULONGLONG rateNudgeUntil = 0;  // the line is up until then; non-zero once it was shown in this run
@@ -698,6 +706,8 @@ HMENU BuildMenu() {
     AppendMenuW(view, MF_STRING, IDM_FIT_WINDOW, L"Fit &window to video");
     AppendMenuW(view, MF_STRING, IDM_ALWAYS_ON_TOP, L"Always on &top");
     AppendMenuW(view, MF_STRING, IDM_SHOW_STATUS, L"Stream &details in status bar");
+    AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(view, MF_STRING, IDM_MUTE_SOUND, L"&Mute iPhone sound");
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(view), L"Vie&w");
 
     HMENU help = CreatePopupMenu();
@@ -732,6 +742,7 @@ void SyncMenu(App& app) {
     CheckMenuItem(menu, IDM_FULLSCREEN, app.fullscreen ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(menu, IDM_ALWAYS_ON_TOP, app.settings.alwaysOnTop ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(menu, IDM_SHOW_STATUS, app.settings.showStatus ? MF_CHECKED : MF_UNCHECKED);
+    CheckMenuItem(menu, IDM_MUTE_SOUND, app.settings.muteSound ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(menu, IDM_SETUP_GUIDE, app.guideOpen ? MF_CHECKED : MF_UNCHECKED);
     EnableMenuItem(menu, IDM_FIT_WINDOW, app.hasPicture && !app.fullscreen && !IsZoomed(app.window) ? MF_ENABLED : MF_GRAYED);
     EnableMenuItem(menu, IDM_SCREENSHOT, app.hasPicture ? MF_ENABLED : MF_GRAYED);
@@ -848,7 +859,7 @@ void ShowAbout(App& app) {
         L"Decoding: FFmpeg (LGPL-2.1-or-later)\n"
         L"Also uses OpenSSL and libplist.\n\n"
         L"This program is free software under the GNU General Public License, version 3 or later, "
-        L"and comes with no warranty. Its source code is published at github.com/ClariSortAi/airwindows.\n\n"
+        L"and comes with no warranty. Its source code is published at github.com/ClariSortAi/phoneport.\n\n"
         L"AirPlay, iPhone, iPad and Mac are trademarks of Apple Inc. This program is not affiliated "
         L"with or endorsed by Apple.";
     TASKDIALOGCONFIG config{};
@@ -1439,7 +1450,7 @@ void InitLicensing(App& app) {
             licensing.asked = true;
             LOGI("[LICENSE] self-test: simulating the Store's answer '%ls'", app.selfTestLicense.c_str());
         } else {
-            LOGW("[LICENSE] --selftest-license needs trial:<1-365>, expired, licensed or store; no licensing in this run");
+            LOGW("[LICENSE] --selftest-license needs trial:<1-365>, expired, overdue, licensed or store; no licensing in this run");
         }
     } else if (!SelfTesting(app) && store_license::HasPackageIdentity()) {
         licensing.asked = true;
@@ -1565,8 +1576,10 @@ void OnLicenseEvents(App& app) {
 }
 
 // Once a minute: the trial's day count moves on without a new read, and once the trial's
-// end date passes on this PC's clock the Store is asked (every 10 minutes until it answers).
-// The clock alone never locks: until the Store says so, the status bar says "Trial ends today".
+// end date passes on this PC's clock the Store is asked (every 10 minutes until it answers
+// that the trial is over or that PhonePort was bought). For the first hour after the end date
+// the status bar says "Trial ends today"; then the tracker locks, whatever the Store's active
+// flag says (store_license::kTrialGrace).
 void OnLicenseTick(App& app) {
     auto& licensing = app.licensing;
     if (!licensing.answered) {
@@ -1574,7 +1587,8 @@ void OnLicenseTick(App& app) {
     }
     const int64_t now = UnixNow();
     if (licensing.tracker.TakeExpiryCheck(now)) {
-        LOGI("[LICENSE] the trial's end date has passed on this PC's clock; asking the Microsoft Store");
+        LOGI("[LICENSE] the trial's end date has passed on this PC's clock; asking the Microsoft Store%s",
+             licensing.state.kind == store_license::Kind::Inactive ? " whether PhonePort was bought" : "");
         licensing.store.Refresh();
     }
     const store_license::State state = licensing.tracker.Current(now);
@@ -1905,6 +1919,15 @@ void DrawStatus(const App& app, const DRAWITEMSTRUCT& item) {
         RECT label{right - licenseWidth, 0, right, height};
         SetTextColor(dc, ui::kTextFaint);
         DrawTextW(dc, app.statusLicense.c_str(), -1, &label, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        right = label.left - Scale(app.window, 18);
+    }
+    // A muted PC is quiet on purpose; say so here, beside the trial countdown, and say that it is the PC:
+    // next to the recording clock a bare "Sound muted" would read as if the recording had no sound.
+    if (!app.statusMute.empty()) {
+        const int muteWidth = measure(app.statusMute);
+        RECT label{right - muteWidth, 0, right, height};
+        SetTextColor(dc, ui::kTextDim);
+        DrawTextW(dc, app.statusMute.c_str(), -1, &label, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         right = label.left - Scale(app.window, 18);
     }
     // The details give way before the status does: they lose parts from the right until the
@@ -2461,6 +2484,12 @@ void OnCommand(App& app, UINT id) {
         settings.showStatus = !settings.showStatus;
         settings.Save();
         break;
+    case IDM_MUTE_SOUND:
+        settings.muteSound = !settings.muteSound;
+        settings.Save();
+        app.audio.SetMuted(settings.muteSound);
+        LOGI("[AUDIO] %s", settings.muteSound ? "muted by the user" : "unmuted by the user");
+        break;
     case IDM_SETUP_GUIDE:
         SetGuideOpen(app, !app.guideOpen);
         break;
@@ -2529,9 +2558,10 @@ void UpdateControlUi(App& app) {
     const std::wstring detail=StatusDetail(app);
     const std::wstring clock=RecordClock(app);
     const std::wstring trial=TrialLabel(app);
+    const std::wstring mute=app.settings.muteSound ? L"PC sound muted" : L"";
     const bool usable=state.ready && app.hasPicture;  // decides the dot's colour, so a change repaints
-    if(text!=app.lastControlStatus || detail!=app.statusDetail || clock!=app.statusClock || trial!=app.statusLicense || usable!=app.statusReady || state.focused!=app.statusFocused){
-        app.lastControlStatus=text;app.statusDetail=detail;app.statusClock=clock;app.statusLicense=trial;app.statusReady=usable;app.statusFocused=state.focused;
+    if(text!=app.lastControlStatus || detail!=app.statusDetail || clock!=app.statusClock || trial!=app.statusLicense || mute!=app.statusMute || usable!=app.statusReady || state.focused!=app.statusFocused){
+        app.lastControlStatus=text;app.statusDetail=detail;app.statusClock=clock;app.statusLicense=trial;app.statusMute=mute;app.statusReady=usable;app.statusFocused=state.focused;
         SetWindowTextW(app.controlStatus,text.c_str());
         InvalidateRect(app.controlStatus,nullptr,FALSE);
     }
@@ -2590,16 +2620,19 @@ void PasteToPhone(HWND window,App& app){
         const auto bytes=data?GlobalSize(data):0;
         const auto chars=static_cast<const wchar_t*>(data?GlobalLock(data):nullptr);
         if(chars){
-            const size_t limit=std::min<size_t>(bytes/sizeof(wchar_t),2049);
+            // Room for a CRLF after every character of a full paste, plus the terminator.
+            const size_t limit=std::min<size_t>(bytes/sizeof(wchar_t),2*kTextLimit+1);
             size_t length=0;while(length<limit && chars[length])++length;
             if(length<limit){text.assign(chars,length);valid=true;}
             GlobalUnlock(data);
         }
     }
     CloseClipboard();
-    const auto ascii=valid?PrintablePaste(text):std::optional<std::string>{};
-    if(!ascii){app.control.RejectInput("Paste rejected: use up to 1,024 US ASCII characters, tabs or newlines.");return;}
-    app.control.SubmitText(*ascii);
+    if(!valid){app.control.RejectInput("Paste not sent: the clipboard holds no text, or too much of it.");return;}
+    const auto typed=TypableText(text);
+    if(typed.tooLong){app.control.RejectInput("Paste not sent: it has more than 4,096 characters.");return;}
+    if(!typed.Ok()){app.control.RejectInput(keys::RefusalMessage(typed.refused));return;}
+    app.control.SubmitText(typed.text);
 }
 
 LRESULT CALLBACK VideoWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -2648,7 +2681,8 @@ LRESULT CALLBACK VideoWindowProc(HWND window, UINT message, WPARAM wParam, LPARA
                 if(down){
                     g_app->wheel.Reset();
                     if(point){SetFocus(window);g_app->control.Focus(true);
-                        if(g_app->control.State().focused){g_app->controlDragging=true;SetCapture(window);g_app->control.Submit(ControlKind::Down,point->first,point->second);}}
+                        if(g_app->control.State().focused){g_app->controlDragging=true;SetCapture(window);g_app->control.Submit(ControlKind::Down,point->first,point->second);}
+                        else g_app->control.NoteIgnored(ControlKind::Down);}
                     // Far out in a bar: not a target. Control stays on; clicking another app returns to Windows.
                 } else if(message==WM_LBUTTONUP){
                     if(g_app->controlDragging)g_app->control.Submit(ControlKind::Up,point?point->first:-1,point?point->second:-1);
@@ -2669,24 +2703,53 @@ LRESULT CALLBACK VideoWindowProc(HWND window, UINT message, WPARAM wParam, LPARA
         }
         if(message==WM_CHAR){
             g_app->wheel.Reset();
-            if(wParam>=32 && wParam<=126)g_app->control.Submit(ControlKind::Text,0,0,static_cast<unsigned char>(wParam));
-            else if(wParam>=128)g_app->control.RejectInput("Text rejected: this keyboard currently supports US ASCII only.");
+            // A character typed with Ctrl but not AltGr (Ctrl+Space) belongs to the shortcut sent at
+            // key down. AltGr is Ctrl+Alt: its characters are text.
+            if((GetKeyState(VK_CONTROL)&0x8000) && !(GetKeyState(VK_MENU)&0x8000))return 0;
+            const auto unit=static_cast<wchar_t>(wParam);
+            if(unit>=0xD800 && unit<0xDC00){g_app->pendingSurrogate=unit;return 0;}
+            std::wstring typedChar;
+            if(unit>=0xDC00 && unit<0xE000 && g_app->pendingSurrogate)typedChar={g_app->pendingSurrogate,unit};
+            else typedChar.assign(1,unit);
+            g_app->pendingSurrogate=0;
+            // Enter, Tab, Backspace and Escape went at key down; their characters are not text.
+            if(unit<32 || unit==127)return 0;
+            const auto typed=TypableText(typedChar,1);
+            if(typed.Ok())g_app->control.SubmitText(typed.text);
+            else g_app->control.RejectInput(keys::RefusalMessage(typed.refused));
+            return 0;
+        }
+        if(message==WM_APP_IOSCTL_INPUT){
+            if(wParam==0)return kIosctlInputReply;
+            // iosctl gives this window the focus first, which turns phone control on.
+            if(GetFocus()!=window)return 0;
+            g_app->wheel.Reset();
+            if(wParam==1){
+                g_app->controlDragging=false;if(GetCapture()==window)ReleaseCapture();
+                g_app->control.Invalidate(); // Home replaces earlier pending input, as the toolbar's does
+                if(g_app->control.State().focused)g_app->control.Submit(ControlKind::Home);
+                else g_app->control.RejectInput("Home is available while the selected iPhone is visibly mirroring.");
+            } else if(wParam==2){
+                g_app->control.Submit(ControlKind::Key,0,0,static_cast<unsigned char>(lParam&0xFF),
+                                      static_cast<unsigned char>((lParam>>8)&keys::kModifierMask));
+            }
             return 0;
         }
         if(message==WM_PASTE){PasteToPhone(window,*g_app);return 0;}
         if(message==WM_KEYDOWN){
-            if(wParam=='V' && (GetKeyState(VK_CONTROL)&0x8000)){
+            if(wParam==VK_F11 || (wParam==VK_ESCAPE && g_app->fullscreen))return SendMessageW(GetParent(window),message,wParam,lParam);
+            // Ctrl acts as Command, and the editing keys do what they do in Windows (pc_keys.h).
+            const auto key=pc_keys::Translate(static_cast<unsigned>(wParam),(GetKeyState(VK_CONTROL)&0x8000)!=0,
+                                              (GetKeyState(VK_SHIFT)&0x8000)!=0,(GetKeyState(VK_MENU)&0x8000)!=0);
+            if(key.route==pc_keys::Route::Paste){
                 if(!(lParam&(1LL<<30)))PasteToPhone(window,*g_app);
                 return 0;
             }
-            if(wParam==VK_F11 || (wParam==VK_ESCAPE && g_app->fullscreen))return SendMessageW(GetParent(window),message,wParam,lParam);
-            unsigned char usage=0;
-            switch(wParam){case VK_RETURN:usage=40;break;case VK_BACK:usage=42;break;case VK_TAB:usage=43;break;
-                case VK_RIGHT:usage=79;break;case VK_LEFT:usage=80;break;case VK_DOWN:usage=81;break;case VK_UP:usage=82;break;}
-            if(usage){
+            if(key.route==pc_keys::Route::Stroke){
                 // Auto-repeat outruns BLE (~30 keys/s vs ~10/s) and would expire the queue;
                 // skip repeats while earlier input is still being sent.
-                if(!((lParam&(1LL<<30)) && g_app->control.State().busy))g_app->control.Submit(ControlKind::Key,0,0,usage);
+                if(!((lParam&(1LL<<30)) && g_app->control.State().busy))
+                    g_app->control.Submit(ControlKind::Key,0,0,key.stroke.usage,key.stroke.modifiers);
                 return 0;
             }
         }
@@ -3278,7 +3341,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
             SendMessageW(app.controlHelp,TTM_ADDTOOLW,0,reinterpret_cast<LPARAM>(&info));
         };
         tip(app.controlPeer,L"Bluetooth mouse and keyboard for an iPhone: pair, choose the phone, or disconnect.");
-        tip(app.controlHome,L"Home. One-time setup on the iPhone: Settings > Accessibility > Touch > AssistiveTouch > Devices > this PC > Customize Additional Buttons, press this button, then assign Button 2 to Home. Right-clicking the picture does the same.");
+        tip(app.controlHome,L"Home. Sends Command+H, which works as soon as the iPhone is paired. Right-clicking the picture sends Button 2, which goes Home only after you assign it in AssistiveTouch.");
         tip(app.controlShot,L"Screenshot (F8). Saves the phone's picture to Pictures\\PhonePort and copies it.");
         tip(app.controlRecord,L"Record (F9). Saves video and the phone's sound to Videos\\PhonePort. Press again to stop.");
         tip(app.controlFull,L"Full screen (F11). Esc returns.");
@@ -3290,6 +3353,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     app.accelerators=CreateAcceleratorTableW(keys,ARRAYSIZE(keys));
     app.video.SetRecorder(&app.recorder);
     app.audio.SetRecorder(&app.recorder);
+    app.audio.SetMuted(app.settings.muteSound);
+    if (app.settings.muteSound) {
+        LOGI("[AUDIO] muted at start: the saved View > Mute iPhone sound setting");
+    }
     RebuildFonts(app);
     // A new user sees the guide first. Someone who already paired a phone has done all of this.
     if(!app.settings.setupGuideSeen && app.settings.controlPhone.empty() && !SelfTesting(app)){

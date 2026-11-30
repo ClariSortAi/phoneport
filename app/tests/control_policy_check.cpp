@@ -1,8 +1,11 @@
 #include "control_queue.h"
+#include "backend_status.h"
 #include "absolute_buttons.h"
 #include "subscriber_selection.h"
 #include "peer_state.h"
 #include "phone_pairs.h"
+#include "pc_keys.h"
+#include "key_strokes.h"
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -48,19 +51,29 @@ int main(){
     while(queue.Size()>1){const auto part=queue.Pop(1200);check(part&&part->kind==ControlKind::Text);received+=part->text;}
     check(received.size()==80 && received.substr(0,26)=="abcdefghijklmnopqrstuvwxyz");
     check(queue.Pop(1200)->kind==ControlKind::Click);
-    ControlAction paste{ControlKind::Text};paste.text=std::string(1024,'x');
+    ControlAction paste{ControlKind::Text};paste.text=std::string(kTextLimit,'x');
     check(queue.Push(paste,2000));check(!queue.Push({ControlKind::Text,0,0,'y'},2001));
     check(queue.LastFailure()==ControlQueue::Failure::Capacity && queue.Size()==0);
-    queue.Focus(true);queue.Push(paste,2000);const auto part=queue.Pop(2100);check(part&&part->text.size()==4);
+    queue.Focus(true);queue.Push(paste,2000);const auto part=queue.Pop(2100);check(part&&part->text.size()==4&&part->strokes==4);
     queue.Focus(false);check(!queue.Valid(*part,2101) && queue.Size()==0);
-    queue.Focus(true);queue.Push(paste,3000);check(queue.Pop(33001).has_value()); // 1,024 characters get 60 ms each, not a flat 30 s
-    check(!queue.Pop(3000+61441) && queue.LastFailure()==ControlQueue::Failure::Expired);
+    // 4,096 keystrokes get 200 ms each, not a flat 30 s.
+    queue.Focus(true);queue.Push(paste,3000);check(queue.Pop(3000+30001).has_value());
+    check(queue.Pop(3000+kTextLimit*kTextMsPerStroke).has_value());
+    check(!queue.Pop(3000+kTextLimit*kTextMsPerStroke+1) && queue.LastFailure()==ControlQueue::Failure::Expired);
     queue.Focus(true);for(int i=0;i<4;++i)check(queue.Push({ControlKind::ScrollDown,10,20},4000+i));
     check(queue.Size()==2); // extra wheel steps are dropped, not left to expire
     check(queue.Push({ControlKind::ScrollUp,10,20},4010) && queue.Size()==3);
-    const auto normalized=PrintablePaste(L"first\r\nsecond\tline\rthird");check(normalized&&*normalized=="first\nsecond\tline\nthird");
-    check(!PrintablePaste(L"caf\u00e9"));check(!PrintablePaste(std::wstring(1025,L'a')));
-    check(PrintablePaste(std::wstring(1024,L'a'))->size()==1024);
+    const auto normalized=TypableText(L"first\r\nsecond\tline\rthird");check(normalized.Ok()&&normalized.text=="first\nsecond\tline\nthird");
+    check(TypableText(L"caf\u00e9").text=="caf\xC3\xA9");                     // UTF-8 on the queue
+    check(TypableText(L"\u201Cquoted\u201D \u2014 it\u2019s \u2013 fine\u2026").Ok()); // typographic quotes and dashes never refuse a paste
+    check(TypableText(L"a\u00A0b").text=="a b");                               // a no-break space types a space
+    const auto cyrillic=TypableText(L"ok \u0416 no");check(!cyrillic.Ok()&&cyrillic.refused==0x416&&cyrillic.text.empty());
+    const auto emoji=TypableText(L"hi \xD83D\xDE00");check(emoji.refused==0x1F600);   // a surrogate pair is one character
+    check(TypableText(L"x\xD83D").refused==0xD83D);                            // a lone half is refused
+    check(TypableText(L"bell\x07").refused==7);
+    check(TypableText(std::wstring(kTextLimit+1,L'a')).tooLong && TypableText(std::wstring(kTextLimit,L'a')).text.size()==kTextLimit);
+    check(TypableText(std::wstring(kTextLimit,L'\u00e9')).Ok());                 // the limit counts characters, not bytes
+    check(TypableText(L"ab",1).tooLong && TypableText(L"\r\n",1).Ok());     // a CRLF is one character
     ControlFrameGate gate;
     check(gate.Accept(5));check(!gate.Await(5)); // decoder wins the scheduling race
     check(gate.Await(6));check(!gate.Accept(5));check(gate.Accept(6));
@@ -229,5 +242,196 @@ int main(){
     forced.Start(senderA+"="+phoneA,phoneB,"",true);
     check(forced.wanted==phoneB && forced.OnSender(senderA) && forced.Matches(phoneB) && forced.pairs.Phone(senderA)==phoneB);
     forced.OnMirrorEnded();check(!forced.OnSender(senderC) && forced.wanted.empty()); // only the first
-    std::cout<<checks<<" control queue, coordinate and phone selection checks passed\n";
+    // Every Option character, from the macOS/iOS U.S. layout, written here independently of
+    // key_strokes.h: dead accents (key, then the base letter) and direct characters.
+    struct Dead { uint8_t key; std::u32string lower, upper; std::string base; };
+    const Dead deads[] = {
+        {0x08, U"\u00E1\u00E9\u00ED\u00F3\u00FA", U"\u00C1\u00C9\u00CD\u00D3\u00DA", "aeiou"},               // Option+e, acute
+        {0x35, U"\u00E0\u00E8\u00EC\u00F2\u00F9", U"\u00C0\u00C8\u00CC\u00D2\u00D9", "aeiou"},               // Option+`, grave
+        {0x0C, U"\u00E2\u00EA\u00EE\u00F4\u00FB", U"\u00C2\u00CA\u00CE\u00D4\u00DB", "aeiou"},               // Option+i, circumflex
+        {0x18, U"\u00E4\u00EB\u00EF\u00F6\u00FC\u00FF", U"\u00C4\u00CB\u00CF\u00D6\u00DC\u0178", "aeiouy"}, // Option+u, diaeresis
+        {0x11, U"\u00E3\u00F1\u00F5", U"\u00C3\u00D1\u00D5", "ano"},                                     // Option+n, tilde
+    };
+    struct Direct { char32_t character; char key; bool shift; };
+    const Direct directs[] = {
+        {0xE7,'c',false},{0xC7,'c',true},{0xE5,'a',false},{0xC5,'a',true},{0xF8,'o',false},{0xD8,'o',true},
+        {0xE6,'\'',false},{0xC6,'\'',true},{0x153,'q',false},{0x152,'q',true},{0xDF,'s',false},
+        {0xA1,'1',false},{0xBF,'/',true},{0x20AC,'2',true},{0xA3,'3',false},{0xA5,'y',false},{0xA2,'4',false},
+        {0xA9,'g',false},{0xAE,'r',false},{0x2122,'2',false},{0xB0,'8',true},{0xA7,'6',false},{0xB6,'7',false},
+        {0x2022,'8',false},{0x2026,';',false},{0x2013,'-',false},{0x2014,'-',true},{0x201C,'[',false},{0x201D,'[',true},
+        {0x2018,']',false},{0x2019,']',true},{0xAB,'\\',false},{0xBB,'\\',true},{0xB1,'=',true},{0x2260,'=',false},
+        {0xB5,'m',false},{0x3C0,'p',false},{0xF7,'/',false},{0x2264,',',false},{0x2265,'.',false},
+    };
+    using keys::Stroke;
+    const auto strokesOf=[](char32_t c){std::vector<Stroke> out;keys::CharStrokes(c,out);return out;};
+    const auto plain=[](char key){Stroke stroke;keys::AsciiStroke(char32_t(key),stroke);return stroke.usage;};
+    size_t expected=0;
+    std::set<char32_t> seen;
+    for(const auto& dead : deads){
+        check(dead.lower.size()==dead.base.size() && dead.upper.size()==dead.base.size());
+        for(size_t i=0;i<dead.base.size();++i){
+            const uint8_t base=plain(dead.base[i]);
+            // Dead key first, released, then the letter; Shift on the letter for a capital.
+            check(strokesOf(dead.lower[i])==std::vector<Stroke>({{keys::kOption,dead.key},{0,base}}));
+            check(strokesOf(dead.upper[i])==std::vector<Stroke>({{keys::kOption,dead.key},{keys::kShift,base}}));
+            seen.insert(dead.lower[i]);seen.insert(dead.upper[i]);expected+=2;
+        }
+    }
+    for(const auto& direct : directs){
+        check(strokesOf(direct.character)==std::vector<Stroke>({{uint8_t(keys::kOption|(direct.shift?keys::kShift:0)),plain(direct.key)}}));
+        seen.insert(direct.character);++expected;
+    }
+    check(expected==88 && seen.size()==88 && keys::OptionTable().size()==88); // no entry missing, none extra
+    for(const auto& entry : keys::OptionTable())check(seen.count(entry.character)==1);
+    // ASCII as before: Shift for capitals and shifted symbols.
+    Stroke ascii;
+    check(keys::AsciiStroke(U'a',ascii)&&ascii==Stroke{0,0x04});check(keys::AsciiStroke(U'Z',ascii)&&ascii==Stroke{keys::kShift,0x1D});
+    check(keys::AsciiStroke(U'!',ascii)&&ascii==Stroke{keys::kShift,0x1E});check(keys::AsciiStroke(U'~',ascii)&&ascii==Stroke{keys::kShift,0x35});
+    check(keys::AsciiStroke(U'\n',ascii)&&ascii==Stroke{0,0x28});check(keys::AsciiStroke(U'0',ascii)&&ascii==Stroke{0,0x27});
+    check(!keys::AsciiStroke(U'\x7f',ascii)&&!keys::AsciiStroke(U'\r',ascii));
+    check(strokesOf(0xA0)==std::vector<Stroke>({{0,0x2C}}));
+    check(strokesOf(0x416).empty()&&strokesOf(0x1F600).empty()&&strokesOf(7).empty()&&strokesOf(0xFFFD).empty());
+    check(keys::RefusalMessage(0x416)=="Text not sent: \"\xD0\x96\" cannot be typed on the iPhone's U.S. keyboard layout.");
+    check(keys::RefusalMessage(7)=="Text not sent: U+0007 cannot be typed on the iPhone's U.S. keyboard layout.");
+    check(keys::RefusalMessage(0x1F600).find("\"\xF0\x9F\x98\x80\"")!=std::string::npos);
+    // Reports: every press is followed by a release of everything.
+    std::vector<Stroke> typed;for(char32_t c:std::u32string(U"\u00C9a\u00F1"))keys::CharStrokes(c,typed);
+    const auto reports=keys::TypingReports(typed);
+    const keys::Report up(8,0);
+    check(reports==std::vector<keys::Report>({{4,0,0x08,0,0,0,0,0},up,{2,0,0x08,0,0,0,0,0},up,{0,0,0x04,0,0,0,0,0},up,
+                                               {4,0,0x11,0,0,0,0,0},up,{0,0,0x11,0,0,0,0,0},up}));
+    check(keys::ShortcutReports({keys::kCommand,keys::kH})==std::vector<keys::Report>({{8,0,0,0,0,0,0,0},{8,0,0x0B,0,0,0,0,0},{8,0,0,0,0,0,0,0},up}));
+    check(keys::ShortcutReports({0,keys::kEscape})==std::vector<keys::Report>({{0,0,0x29,0,0,0,0,0},up}));
+    // UTF-8 on the queue.
+    std::string utf8;for(char32_t c:std::u32string(U"a\u00E9\u20AC\U0001F600"))keys::AppendUtf8(utf8,c);
+    check(utf8=="a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80" && keys::DecodeUtf8(utf8)==U"a\u00E9\u20AC\U0001F600");
+    check(keys::DecodeUtf8("\xC3")==U"\uFFFD" && keys::DecodeUtf8("\xC3(")==U"\uFFFD(");
+    // Chunks end on a character and hold at most four keystrokes; a dead accent costs two.
+    queue.Focus(true);
+    ControlAction accents{ControlKind::Text};accents.text=TypableText(L"\u00E9a\u00E9b\u00E9\u00E9\u00E9").text;
+    check(queue.Push(accents,20000));
+    std::vector<std::string> chunks;
+    while(queue.Size()){const auto chunk=queue.Pop(20001);check(chunk.has_value());chunks.push_back(chunk->text);check(chunk->strokes<=kChunkStrokes);}
+    check(chunks==std::vector<std::string>({"\xC3\xA9" "a","\xC3\xA9" "b","\xC3\xA9\xC3\xA9","\xC3\xA9"}));
+    // Capacity counts characters, and the deadline counts keystrokes.
+    queue.Focus(true);ControlAction wide{ControlKind::Text};wide.text=TypableText(std::wstring(kTextLimit,L'\u00e9')).text;
+    check(wide.text.size()==2*kTextLimit && queue.Push(wide,0) && !queue.Push({ControlKind::Text,0,0,'a'},1));
+    queue.Focus(true);ControlAction hundred{ControlKind::Text};hundred.text=TypableText(std::wstring(100,L'\u00e9')).text;
+    queue.Push(hundred,0);check(queue.Pop(40000).has_value());check(!queue.Pop(40001)); // 200 keystrokes get 40 s
+    queue.Focus(true);queue.Push({ControlKind::Text,0,0,'a'},0);check(queue.Pop(30000).has_value()); // the 30 s floor stays
+    queue.Focus(true);for(int i=0;i<50;++i)queue.Push({ControlKind::Text,0,0,static_cast<unsigned char>('a')},0);
+    ControlAction more{ControlKind::Text};more.text=TypableText(std::wstring(150,L'\u00e8')).text;queue.Push(more,100);
+    check(queue.Size()==1 && queue.Pop(100+70000).has_value() && !queue.Pop(100+70001)); // a merged job: 350 keystrokes from the last push
+    // Shortcuts keep their modifiers through the queue.
+    queue.Focus(true);check(queue.Push({ControlKind::Key,0,0,keys::kH,keys::kCommand},50000));
+    const auto chordAction=queue.Pop(50001);check(chordAction&&chordAction->key==0x0B&&chordAction->modifiers==keys::kCommand);
+    // PC keys: Ctrl acts as Command; editing keys work as in Windows; AltGr is text.
+    using pc_keys::Translate;using pc_keys::Route;
+    const auto is=[&](unsigned vk,bool ctrl,bool shift,bool alt,uint8_t modifiers,uint8_t usage){
+        const auto decision=Translate(vk,ctrl,shift,alt);
+        return decision.route==Route::Stroke && decision.stroke==Stroke{modifiers,usage};
+    };
+    const uint8_t C=keys::kCommand,S=keys::kShift,O=keys::kOption;
+    check(is('C',true,false,false,C,0x06) && is('X',true,false,false,C,0x1B) && is('A',true,false,false,C,0x04));
+    check(is('Z',true,false,false,C,0x1D) && is('Z',true,true,false,C|S,0x1D) && is('Y',true,false,false,C|S,0x1D));
+    check(is('F',true,false,false,C,0x09) && is('H',true,false,false,C,0x0B) && is('1',true,false,false,C,0x1E) && is('0',true,false,false,C,0x27));
+    check(is(pc_keys::kSpace,true,false,false,C,0x2C) && is(pc_keys::kTab,true,false,false,C,0x2B) && is(pc_keys::kTab,true,true,false,C|S,0x2B));
+    check(Translate('V',true,false,false).route==Route::Paste);                         // Ctrl+V types the PC clipboard
+    check(is('V',true,true,false,C,0x19));                                              // Ctrl+Shift+V pastes the phone's
+    check(is(pc_keys::kLeft,false,true,false,S,0x50) && is(pc_keys::kRight,false,true,false,S,0x4F));   // select
+    check(is(pc_keys::kUp,false,true,false,S,0x52) && is(pc_keys::kDown,false,false,false,0,0x51));
+    check(is(pc_keys::kLeft,true,false,false,O,0x50) && is(pc_keys::kRight,true,true,false,O|S,0x4F));  // word jump, word select
+    check(is(pc_keys::kBack,true,false,false,O,0x2A) && is(pc_keys::kBack,false,false,false,0,0x2A));
+    check(is(pc_keys::kDelete,false,false,false,0,0x4C) && is(pc_keys::kDelete,true,false,false,O,0x4C));
+    check(is(pc_keys::kHome,false,false,false,C,0x50) && is(pc_keys::kEnd,false,true,false,C|S,0x4F)); // line ends
+    check(is(pc_keys::kHome,true,false,false,C,0x52) && is(pc_keys::kEnd,true,true,false,C|S,0x51));   // document ends
+    check(is(pc_keys::kEscape,false,false,false,0,0x29) && is(pc_keys::kPrior,false,false,false,0,0x4B) && is(pc_keys::kNext,false,true,false,S,0x4E));
+    check(is(pc_keys::kReturn,false,false,false,0,0x28) && is(pc_keys::kTab,false,true,false,S,0x2B));
+    for(unsigned vk : {unsigned('E'),unsigned('V'),unsigned('Q'),unsigned('2'),pc_keys::kLeft,pc_keys::kReturn})
+        for(bool shift : {false,true})check(Translate(vk,true,shift,true).route==Route::None); // AltGr: never a shortcut or a paste
+    check(Translate(pc_keys::kReturn,false,false,true).route==Route::None);              // Alt+Enter stays full screen
+    check(Translate('A',false,false,false).route==Route::None && Translate('A',false,true,false).route==Route::None); // letters are WM_CHAR text
+    check(Translate(pc_keys::kSpace,false,false,false).route==Route::None);
+    check(Translate(0x77,false,false,false).route==Route::None && Translate(0x7A,false,false,false).route==Route::None); // F8, F11
+    check(Translate(0xBA,true,false,false).route==Route::None);                          // Ctrl+; is nothing on the phone
+
+    // Ignored input is logged with the first reason that applies: focus, mirror, pause, picture, Bluetooth.
+    MirrorFlags off,live,locked;
+    live.SetRunning(true);locked.SetRunning(true);locked.SetPaused(true);
+    check(WhyIgnored(false,off,false,false)==IgnoredReason::NotFocused);                 // everything wrong: focus is named
+    check(WhyIgnored(false,live,true,true)==IgnoredReason::NotFocused);                  // everything else fine
+    check(WhyIgnored(true,off,false,false)==IgnoredReason::NoMirror);
+    check(WhyIgnored(true,off,true,true)==IgnoredReason::NoMirror);
+    check(WhyIgnored(true,locked,false,false)==IgnoredReason::MirrorPaused);              // paused before picture and Bluetooth
+    check(WhyIgnored(true,locked,true,true)==IgnoredReason::MirrorPaused);
+    check(WhyIgnored(true,live,false,false)==IgnoredReason::WaitingForPicture);           // picture before Bluetooth
+    check(WhyIgnored(true,live,false,true)==IgnoredReason::WaitingForPicture);
+    check(WhyIgnored(true,live,true,false)==IgnoredReason::BluetoothNotReady);
+    check(WhyIgnored(true,live,true,true)==IgnoredReason::Stopped);                       // every flag holds: the queue was stopped
+    check(std::string(IgnoredText(IgnoredReason::NotFocused))=="not focused" && std::string(IgnoredText(IgnoredReason::NoMirror))=="no mirror" &&
+          std::string(IgnoredText(IgnoredReason::MirrorPaused))=="mirror paused" && std::string(IgnoredText(IgnoredReason::WaitingForPicture))=="waiting for picture" &&
+          std::string(IgnoredText(IgnoredReason::BluetoothNotReady))=="Bluetooth not ready" && *IgnoredText(IgnoredReason::Stopped)!='\0');
+    for(const auto kind : {ControlKind::Down,ControlKind::Secondary,ControlKind::Key,ControlKind::Text,ControlKind::Home})check(LogsIgnored(kind));
+    for(const auto kind : {ControlKind::Point,ControlKind::Up,ControlKind::Click,ControlKind::ScrollUp,ControlKind::ScrollDown})check(!LogsIgnored(kind));
+    IgnoredLog notes;
+    const auto notFocused=IgnoredReason::NotFocused,noMirror=IgnoredReason::NoMirror;
+    check(!notes.ShouldLog(ControlKind::Point,notFocused,100) && !notes.ShouldLog(ControlKind::Up,notFocused,100)); // moves and releases: never
+    check(notes.ShouldLog(ControlKind::Down,notFocused,100) && notes.ShouldLog(ControlKind::Down,notFocused,101) && notes.ShouldLog(ControlKind::Down,notFocused,102)); // three presses, three lines
+    check(notes.ShouldLog(ControlKind::Secondary,notFocused,103) && notes.ShouldLog(ControlKind::Home,notFocused,104));
+    check(notes.ShouldLog(ControlKind::Key,notFocused,1000));                             // a held key: one line, then one a second
+    check(!notes.ShouldLog(ControlKind::Key,notFocused,1033) && !notes.ShouldLog(ControlKind::Key,notFocused,1999));
+    check(!notes.ShouldLog(ControlKind::Text,notFocused,1500));                           // typed text shares the key's line
+    check(notes.ShouldLog(ControlKind::Down,notFocused,1600) && !notes.ShouldLog(ControlKind::Key,notFocused,1700)); // a press does not reset it
+    check(notes.ShouldLog(ControlKind::Key,notFocused,2000));                             // a second after the last line
+    check(notes.ShouldLog(ControlKind::Key,noMirror,2010));                               // another reason is news
+    check(notes.ShouldLog(ControlKind::Key,notFocused,2020));                             // and so is going back to the first
+
+    // The status bar gets a sentence about what to do; the raw text stays in the log.
+    const auto plainOf=[](const char* raw){return PlainInputFailure(raw);};
+    const std::vector<std::pair<std::string,std::string>> internal={
+        {"Bind the intended phone first","no connected iPhone is selected"},
+        {"Enable one action while watching the bound phone","control had already stopped"},
+        {"Bound client lost report subscriptions; observe and bind again","Bluetooth dropped"},
+        {"Notification timeout; outcome unknown, do not replay","did not confirm"},
+        {"Notification failed; outcome unknown, do not replay","did not confirm"},
+        {"Report exceeds notification size","Details are in the log"},                    // anything else: the general sentence
+        {"Pointer coordinates are 0..32767","Details are in the log"},
+        {"","Details are in the log"},
+    };
+    for(const auto& entry : internal){
+        const auto shown=plainOf(entry.first.c_str());
+        check(shown.find(entry.second)!=std::string::npos && shown!=entry.first && !shown.empty() && shown.back()=='.');
+        // What the person reads never carries the backend's words, and never says anything was retried.
+        for(const char* word : {"Bind","bind","subscriptions","outcome unknown","replay","retried","resent","sent again","exception"})check(shown.find(word)==std::string::npos);
+        check(shown.size()<=120);                                                           // fits a status bar before it is cut
+    }
+    check(plainOf("Bound client lost report subscriptions; observe and bind again").find("may not have arrived")!=std::string::npos); // a partly sent action is not called unsent
+    check(plainOf("Notification timeout; outcome unknown, do not replay").find("may not have arrived")!=std::string::npos);
+    check(plainOf("Bind the intended phone first").find("was not sent")!=std::string::npos && plainOf("Enable one action while watching the bound phone").find("was not sent")!=std::string::npos);
+    for(const char* sentence : {"The selected iPhone is asleep. Wake it, or choose the phone that is on screen.",
+                                "Input was canceled before it was sent. Click the phone picture to try again.",
+                                "No Bluetooth adapter found. Turn Bluetooth on in Windows, then click Pair Bluetooth."})
+        check(PlainInputFailure(sentence)==sentence);                                      // already written for the status line
+    check(PlainInputFailure(keys::RefusalMessage(0x416))==keys::RefusalMessage(0x416));
+
+    // Backend status in the log: a battery read must not make a new line, a real change must.
+    const auto backendStatus=[](int battery,int remaining,int reads,int writes,int subscriptions,int batteryReads,const char* diagnostics){
+        return std::string("{\"backend\":\"native_cpp_winrt\",\"characteristics\":9,\"battery_level\":")+std::to_string(battery)+
+            ",\"battery_source\":\"GetSystemPowerStatus\",\"battery_present\":true,\"discovery_active\":true,\"discovery_remaining_ms\":"+std::to_string(remaining)+
+            ",\"publication_stop_failed\":false,\"keyboard_subscriptions\":"+std::to_string(subscriptions)+",\"read_callbacks\":"+std::to_string(reads)+
+            ",\"write_callbacks\":"+std::to_string(writes)+",\"subscription_callbacks\":8,\"input_enabled\":false,\"bound\":\"0000000000000000\",\"candidates\":[],"
+            "\"diagnostic_count\":0,\"diagnostics\":["+diagnostics+"],\"diagnostic_reads\":true,\"reads_by_characteristic\":{\"battery\":"+std::to_string(batteryReads)+
+            ",\"info\":6,\"map\":6}}";
+    };
+    const auto stable=StableBackendStatus(backendStatus(80,90000,1223,9416,2,1211,""));
+    check(stable==StableBackendStatus(backendStatus(79,88000,1224,9417,2,1212,"")));      // a battery read, a poll, a write: same line
+    check(stable!=StableBackendStatus(backendStatus(80,90000,1223,9416,3,1211,"")));      // a subscription: a new line
+    check(stable!=StableBackendStatus(backendStatus(80,90000,1223,9416,2,1211,"{\"stage\":\"release_mouse\",\"hresult\":\"0x80004005\"}"))); // a diagnostic too
+    check(stable.find("reads_by_characteristic")==std::string::npos && stable.find("read_callbacks")==std::string::npos &&
+          stable.find("write_callbacks")==std::string::npos && stable.find("battery_level")==std::string::npos &&
+          stable.find("discovery_remaining_ms")==std::string::npos && stable.find("battery_present")==std::string::npos);
+    check(stable.find("keyboard_subscriptions")!=std::string::npos && stable.find("subscription_callbacks")!=std::string::npos &&
+          stable.find("diagnostics")!=std::string::npos && stable.find("\"bound\"")!=std::string::npos);
+    check(stable.size()>2 && stable.front()=='{' && stable.back()=='}' && stable.find(",}")==std::string::npos && stable.find(",,")==std::string::npos); // still valid JSON text
+    std::cout<<checks<<" control queue, coordinate, keyboard and phone selection checks passed\n";
 }

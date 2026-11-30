@@ -6,7 +6,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 #include <cmath>
+#include "key_strokes.h"
 
 enum class ControlKind { Point, Click, Down, Up, ScrollUp, ScrollDown, Text, Key, Home, Secondary };
 // WM_MOUSEWHEEL may deliver fractions of a 120-unit notch. Carry only the
@@ -29,9 +31,27 @@ struct ControlAction {
     ControlKind kind;
     int x = 0, y = 0;
     unsigned char key = 0;
+    unsigned char modifiers = 0; // Key only: keys::kCtrl, kShift, kOption, kCommand
     uint64_t epoch = 0, deadline = 0;
-    std::string text;
+    std::string text; // Text only: UTF-8
+    size_t strokes = 0; // Text only: keystrokes in text, kept by the queue
 };
+// Pending text the queue holds, in characters. A character costs one or two keystrokes
+// (a dead accent is two), and each keystroke is a press and a release report.
+constexpr size_t kTextLimit = 4096;
+// Budget per keystroke for a text job's deadline. BLE was seen at about 10 to 16 reports
+// a second; 200 ms covers two reports at the slow end, so a long paste is not cut off
+// half typed. Focus loss still drops it at once.
+constexpr uint64_t kTextMsPerStroke = 200;
+// Keystrokes per chunk. Each chunk takes a fresh two-second backend lease, and eight
+// reports fit in it at the slow end, as four ASCII characters always did.
+constexpr size_t kChunkStrokes = 4;
+inline size_t TextStrokes(std::string_view utf8) {
+    size_t strokes = 0;
+    for (const auto c : keys::DecodeUtf8(utf8)) strokes += std::max<size_t>(1, keys::StrokeCount(c));
+    return strokes;
+}
+inline size_t TextChars(std::string_view utf8) { return keys::DecodeUtf8(utf8).size(); }
 // Queue mutation is serialized by its owner. Valid() is also used by the BLE
 // send path and reads only atomics, allowing focus loss to invalidate an action.
 class ControlQueue {
@@ -41,23 +61,26 @@ public:
         armed_.store(false);
         epoch_.fetch_add(1);
         actions_.clear();
-        textBytes_=0;failure_=Failure::None;
+        textChars_=0;failure_=Failure::None;
         armed_.store(enabled);
     }
     bool Armed() const { return armed_.load(); }
     bool Push(ControlAction action, uint64_t now) {
         if (!Armed()) return false;
-        // Text gets about 60 ms per character (two BLE reports each), never less than 30 s.
-        const auto textDeadline=[now](size_t bytes){return now+std::max<uint64_t>(30000,60*bytes);};
-        action.epoch = epoch_.load(); action.deadline = action.kind==ControlKind::Text?textDeadline(action.text.size()):now+2000;
+        // A text job's deadline grows with its keystrokes, never less than 30 s.
+        const auto textDeadline=[now](size_t strokes){return now+std::max<uint64_t>(30000,kTextMsPerStroke*strokes);};
+        action.epoch = epoch_.load(); action.deadline = now+2000;
         if(action.kind==ControlKind::Text){
             if(action.text.empty())action.text.assign(1,char(action.key));
-            if(textBytes_+action.text.size()>1024){Focus(false);failure_=Failure::Capacity;return false;}
-            textBytes_+=action.text.size();
+            const size_t chars=TextChars(action.text);
+            if(textChars_+chars>kTextLimit){Focus(false);failure_=Failure::Capacity;return false;}
+            textChars_+=chars;
+            action.strokes=TextStrokes(action.text);
             if(!actions_.empty() && actions_.back().kind==ControlKind::Text){
-                auto& back=actions_.back();back.text+=action.text;
-                back.deadline=std::max(back.deadline,textDeadline(back.text.size()));return true;
+                auto& back=actions_.back();back.text+=action.text;back.strokes+=action.strokes;
+                back.deadline=std::max(back.deadline,textDeadline(back.strokes));return true;
             }
+            action.deadline=textDeadline(action.strokes);
         }
         // ponytail: a swipe takes ~0.5 s over BLE, so more than two pending in one
         // direction would pass the 2 s deadline and stop control. Extra wheel steps
@@ -87,9 +110,19 @@ public:
         if(value.kind==ControlKind::Text){
             // Short chunks retain the original job deadline and ordering. Each
             // chunk acquires a fresh backend action lease, never an input replay.
-            const auto count=std::min<size_t>(4,value.text.size());
-            value.text.resize(count);textBytes_-=count;
-            if(actions_.front().text.size()>count)actions_.front().text.erase(0,count);
+            // A chunk ends on a character boundary and holds at most kChunkStrokes
+            // keystrokes, but always at least one character.
+            const auto& whole=actions_.front().text;
+            size_t bytes=0,strokes=0,chars=0;
+            while(bytes<whole.size()){
+                const size_t length=std::min(keys::Utf8Length(static_cast<unsigned char>(whole[bytes])),whole.size()-bytes);
+                const size_t cost=std::max<size_t>(1,keys::StrokeCount(keys::DecodeUtf8(std::string_view(whole).substr(bytes,length)).front()));
+                if(chars>0 && strokes+cost>kChunkStrokes)break;
+                bytes+=length;strokes+=cost;++chars;
+            }
+            value.text.resize(bytes);value.strokes=strokes;textChars_-=std::min(textChars_,chars);
+            auto& front=actions_.front();front.strokes-=std::min(front.strokes,strokes);
+            if(whole.size()>bytes)front.text.erase(0,bytes);
             else actions_.pop_front();
         } else actions_.pop_front();
         return value;
@@ -100,7 +133,7 @@ private:
     std::atomic<uint64_t> epoch_{1};
     std::atomic<bool> armed_{false};
     std::deque<ControlAction> actions_;
-    size_t textBytes_=0;
+    size_t textChars_=0;
     Failure failure_=Failure::None;
 };
 
@@ -127,16 +160,101 @@ struct MirrorFlags {
     bool Live() const {return running && !paused;}
 };
 
-inline std::optional<std::string> PrintablePaste(std::wstring_view input){
-    std::string output;
-    for(size_t i=0;i<input.size();++i){
-        const auto c=input[i];
-        if(c==L'\r'){if(i+1<input.size() && input[i+1]==L'\n')++i;output+='\n';}
-        else if(c==L'\n' || c==L'\t' || (c>=32 && c<=126))output+=char(c);
-        else return {};
-        if(output.size()>1024)return {};
+// Why input from the person at the PC is not being sent, for the log. The queue only takes input
+// while focus, a live mirror, a picture and a ready Bluetooth link all hold (NativeControl's
+// RefreshFocus); this names the first one that does not, in the order a person would fix them.
+// Stopped: every flag holds but the queue is off, because an earlier failure turned it off and the
+// mirror has not been clicked since.
+enum class IgnoredReason { NotFocused, NoMirror, MirrorPaused, WaitingForPicture, BluetoothNotReady, Stopped };
+inline IgnoredReason WhyIgnored(bool focused, const MirrorFlags& mirror, bool picture, bool ready) {
+    if (!focused) return IgnoredReason::NotFocused;
+    if (!mirror.running) return IgnoredReason::NoMirror;
+    if (mirror.paused) return IgnoredReason::MirrorPaused;
+    if (!picture) return IgnoredReason::WaitingForPicture;
+    if (!ready) return IgnoredReason::BluetoothNotReady;
+    return IgnoredReason::Stopped;
+}
+inline const char* IgnoredText(IgnoredReason reason) {
+    switch (reason) {
+    case IgnoredReason::NotFocused: return "not focused";
+    case IgnoredReason::NoMirror: return "no mirror";
+    case IgnoredReason::MirrorPaused: return "mirror paused";
+    case IgnoredReason::WaitingForPicture: return "waiting for picture";
+    case IgnoredReason::BluetoothNotReady: return "Bluetooth not ready";
+    case IgnoredReason::Stopped: return "control stopped by an earlier failure";
     }
-    return output;
+    return "";
+}
+// Presses, right-clicks, keys, text and Home are worth a line when they are ignored. Mouse moves
+// and releases are not: they follow every press, and hover alone would fill the log.
+inline bool LogsIgnored(ControlKind kind) {
+    return kind == ControlKind::Down || kind == ControlKind::Secondary || kind == ControlKind::Key ||
+           kind == ControlKind::Text || kind == ControlKind::Home;
+}
+// Decides which ignored inputs get their line. Every press, right-click and Home does. A key or text
+// repeats at 30 a second while held, so it logs again for the same reason only after a second.
+class IgnoredLog {
+public:
+    static constexpr uint64_t kRepeatMs = 1000;
+    bool ShouldLog(ControlKind kind, IgnoredReason reason, uint64_t now) {
+        if (!LogsIgnored(kind)) return false;
+        if (kind == ControlKind::Key || kind == ControlKind::Text) {
+            if (typed_ && reason == reason_ && now >= at_ && now - at_ < kRepeatMs) return false;
+            typed_ = true; reason_ = reason; at_ = now;
+        }
+        return true;
+    }
+private:
+    bool typed_ = false;
+    IgnoredReason reason_ = IgnoredReason::NotFocused;
+    uint64_t at_ = 0;
+};
+
+// The status bar's words for a Bluetooth action that stopped, from the backend's exception text.
+// The raw text goes to the log; the person gets what happened and what to do. Texts the backend
+// already wrote for the status line (a full sentence ending in a stop) pass through, and any other
+// text gets the general sentence. A press is never retried, so no message says it was.
+inline std::string PlainInputFailure(std::string_view raw) {
+    if (raw == "Bind the intended phone first")
+        return "That input was not sent: no connected iPhone is selected. Choose yours from the phone button.";
+    if (raw == "Enable one action while watching the bound phone")
+        return "That input was not sent: control had already stopped. Click the mirror to take control again.";
+    if (raw == "Bound client lost report subscriptions; observe and bind again")
+        return "The iPhone's Bluetooth dropped, so the last input may not have arrived. Click the mirror once it is back.";
+    if (raw == "Notification timeout; outcome unknown, do not replay" || raw == "Notification failed; outcome unknown, do not replay")
+        return "The iPhone did not confirm the last input, so it may not have arrived. Check the phone, then click the mirror.";
+    if (!raw.empty() && raw.back() == '.') return std::string(raw);
+    return "Bluetooth control stopped because of a problem. Details are in the log. Click the mirror to try again.";
+}
+
+// Text from the clipboard or the keyboard, as the phone can type it: line endings become
+// newlines, a no-break space becomes a space, and every other character must be one the
+// iPhone's U.S. hardware keyboard layout types (keys::CharStrokes). Otherwise `refused` is
+// the first character that cannot be typed, or `tooLong` says the text has more than `limit`
+// characters, and `text` is empty.
+struct PhoneText {
+    std::string text;      // UTF-8
+    char32_t refused = 0;
+    bool tooLong = false;
+    bool Ok() const { return refused == 0 && !tooLong; }
+};
+inline PhoneText TypableText(std::wstring_view input, size_t limit = kTextLimit){
+    PhoneText result;
+    size_t count=0;
+    std::vector<keys::Stroke> strokes;
+    for(size_t i=0;i<input.size();++i){
+        char32_t c=input[i];
+        if(c>=0xD800 && c<0xDC00 && i+1<input.size() && input[i+1]>=0xDC00 && input[i+1]<0xE000){
+            c=0x10000+((c-0xD800)<<10)+(input[i+1]-0xDC00);++i;
+        }
+        if(c==0x0D){if(i+1<input.size() && input[i+1]==0x0A)++i;c=0x0A;}
+        if(c==0xA0)c=0x20;
+        strokes.clear();
+        if(!keys::CharStrokes(c,strokes)){result.text.clear();result.refused=c;return result;}
+        if(++count>limit){result.text.clear();result.tooLong=true;return result;}
+        keys::AppendUtf8(result.text,c);
+    }
+    return result;
 }
 
 // Aspect-fit geometry matches VideoPipeline's centered viewport. A pixel is part of the

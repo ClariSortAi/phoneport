@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.0.3 (2026-11-30)
+
+- Home works as soon as the iPhone is paired. The Home button now sends Command+H. It used to send the accessory's Button 2, which goes Home only after Button 2 is assigned to Home in the iPhone's AssistiveTouch settings. Right-click inside the picture still sends Button 2, and assigning it is now optional. The setup guide says so.
+- Ctrl works as the iPhone's Command key. Ctrl+C, X, A, Z and F do on the phone what they do on the PC, Ctrl+Y and Ctrl+Shift+Z redo, Ctrl+H goes Home and Ctrl+Space opens Search. Ctrl+V still types the PC clipboard's text into the phone. Ctrl+Shift+V pastes the phone's own clipboard.
+- The editing keys work as they do in Windows. Shift with the arrows selects. Ctrl+Left and Ctrl+Right move by word, and Ctrl+Backspace deletes a word. Home and End go to the start and end of the line, Ctrl+Home and Ctrl+End to the start and end of the text. Delete, Escape, Page Up and Page Down reach the phone. AltGr on international keyboards types its character and is not read as a shortcut.
+- You can type and paste accented letters and common symbols: é, ñ, ü, ç, ß, curly quotes, dashes, €, £ and the other characters the iPhone's U.S. keyboard layout types with Option. Text with emoji or another script is still refused, and the status bar now names the character that stopped it. Before, any character outside US ASCII refused the text.
+- A paste can hold 4,096 characters. The limit was 1,024. A long paste takes time, because Bluetooth carries about ten keystrokes a second. Click another window to stop it.
+- View > Mute iPhone sound silences the iPhone's sound on this PC. A recording keeps the sound. The choice is saved, and the status bar says "PC sound muted".
+- A press that PhonePort does not send now leaves a line in the log with the reason: the picture did not have the focus, there was no mirror, the mirror was paused, PhonePort was waiting for a picture, or Bluetooth was not ready. The log also says when queued input was thrown away, when the queue was full and when an action waited too long. Before, these left no trace, so a click that did nothing could not be explained from the log.
+- A failed Bluetooth action shows a plain sentence in the status bar. The technical text stays in the log.
+- The Bluetooth state line in the log is no longer written again for every battery read by the phone.
+- The setup text matches what pairing shows. The iPhone asks you to tap Pair on a Bluetooth Pairing Request, and Windows shows a Pair device window with a PIN to confirm. The phone button reads Pair Bluetooth only at first. The path to the optional Button 2 setting includes Pointer Devices.
+- `iosctl` and the MCP tools type the same characters. `key` and `phoneport_key` press shortcuts such as `cmd+a`, `cmd+shift+z` and `option+left`, and the keys `escape`, `delete`, `pageup` and `pagedown`. `home` and `phoneport_home` send Command+H. With a receiver older than 1.0.3, Home falls back to Button 2 and says so, and shortcuts are refused with nothing sent.
+- PhonePort always exits when its window is closed. In 1.0.2 a close could leave the process running without a window: it waited inside the Microsoft Store library, which was waiting for itself. PhonePort then did nothing when started again, until the process was ended in Task Manager or the PC was restarted. PhonePort no longer calls into that library while closing, and it waits at most 3 seconds for its license thread.
+- A free trial ends on its end date in a PhonePort that stays open. One hour after the end date the unlock panel appears and mirroring stops, as it does at the next start. In 1.0.2 an open PhonePort waited for the Microsoft Store to report the end, and the Store kept reporting an active trial for days. The Store is still asked every 10 minutes, so a purchase made in the Store app unlocks PhonePort without a restart. A bought copy is not affected.
+- New self-test value `--selftest-license overdue`: a trial the Store calls active after its end date.
+- `iosctl type` and `phoneport_type` deliver characters above U+00FF. `iosctl` posted characters through the ANSI message call, so the euro sign, curly quotes and dashes reached PhonePort as other characters and the text was refused. Found on the phone test below.
+- `iosctl` prints its results as UTF-8, so a refused character is named and not shown as "?".
+- The source code address is now github.com/ClariSortAi/phoneport. The old address redirects.
+
+The Bluetooth report map did not change, so a paired iPhone stays paired.
+
+Tried on 2026-11-30 against an iPhone 11 mirroring to this build, with input sent by `iosctl` in the background:
+
+- Home (Command+H) went to the Home Screen from Settings and from Search. Command+Space opened Search and typed no space.
+- Command+A selected all, Command+C and Command+V copied and pasted on the phone, Command+Z undid. Option+Left and Option+Right moved by word, Shift+Left selected, Command+Shift+Left selected to the start of the line, Command+Right went to the end of the line and Option+Backspace deleted a word.
+- These characters arrived as sent: é Ñ ü ç ß € £ ¥ — – “ ” ‘ ’ ¿ ¡ ø å œ æ ™ © ® ≠ π ≤ ≥ « » … • ° ± ÿ Ÿ à è ì ò ù â ê î ô û ã õ Ä Ö Ü. A 264-character text with curly quotes, dashes and accents arrived complete and in order.
+- A Cyrillic word and an emoji were refused with the character named, and nothing was sent.
+- Mute was switched on from the menu, logged, and restored at the next start. PhonePort closed in under 2 seconds with the mirror running and with a real Store context.
+- An overdue trial showed the unlock panel in a simulated run (`--selftest-license overdue`).
+
+Not tried: the keys pressed on a PC keyboard with Ctrl held (they were sent as the Command and Option chords they become), AltGr, Ctrl+V of a long PC clipboard, silence at the speakers by ear, the trial lock against a real Store license, and iPhones other than the iPhone 11. iOS capitalized the first letter of each line itself.
+
 ## 1.0.2 (2026-11-20)
 
 - `iosctl --mcp` is a Model Context Protocol (MCP) server. An agent host such as Claude Code, Claude Desktop or Cursor starts it and gets the mirrored iPhone as eight tools: `phoneport_status`, `phoneport_screenshot`, `phoneport_tap`, `phoneport_swipe`, `phoneport_type`, `phoneport_key`, `phoneport_home` and `phoneport_batch`. Register it with `claude mcp add phoneport -- iosctl --mcp`, or with the command `iosctl` and the argument `--mcp` in a host's JSON file.

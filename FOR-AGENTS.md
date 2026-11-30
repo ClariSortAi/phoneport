@@ -90,7 +90,7 @@ Have them open Settings and verify that the change appears in the mirror. If the
 1. Ask the user to turn on **Settings > Accessibility > Touch > AssistiveTouch**.
 2. Click the phone button in PhonePort while it reads **Pair Bluetooth** (otherwise phone button > **Pair Bluetooth**). Discovery stays open for 120 seconds. If the status bar says the Bluetooth adapter cannot act as a keyboard and mouse, resolve the adapter or driver limitation first. If it says no Bluetooth adapter was found or Bluetooth could not start, turn Bluetooth on in Windows and click **Pair Bluetooth** again.
 3. Ask the user to open the iPhone's **main Settings > Bluetooth** page and select the PC under Other Devices while discovery is still open. The PC's Bluetooth name can differ from the AirPlay receiver name. iOS can keep listing the PC after discovery closes; if pairing finishes then, iOS saves the pairing without PhonePort's input service.
-4. Complete any pairing prompt shown. The tested setup did not show a Windows code prompt; that alone is not a failure.
+4. Have the user complete both pairing prompts. The iPhone shows a Bluetooth Pairing Request with a code: tap **Pair**. Windows shows a **Pair device** window with a PIN: check that it matches the code on the iPhone and click **Yes**.
 5. Select the intended phone in PhonePort by choosing its name from the phone button, with that same phone still mirroring.
 
 The app should say to click the mirrored phone to control it. If discovery expires, click Pair Bluetooth again. If the phone's name never appears in the phone button's menu, inspect the status and recent log entries. The log is in the receiver's data folder, which `iosctl --doctor` reports:
@@ -113,14 +113,9 @@ Select the intended phone explicitly if several appear. PhonePort does not check
 
 Click a harmless visible Settings row inside the phone picture. Confirm that it opens. Click a search field, type `Bluetooth` and check the exact text. Click another Windows application and confirm that typing returns to the PC. No separate Enable step or Escape sequence is required.
 
-Set up Home once:
+Check Home: open an app, click **Home** in the PhonePort toolbar and verify the Home Screen appears. From 1.0.3 it sends Command+H and needs no setup on the phone. A receiver older than 1.0.3 sends Button 2 instead; for it, open **AssistiveTouch > Pointer Devices > Devices > your PC > Customize Additional Buttons** on the phone, click **Home** in PhonePort and assign the detected **Button 2** to **Home**.
 
-1. On the phone, open **AssistiveTouch > Devices > your PC > Customize Additional Buttons**.
-2. Click **Home** in the PhonePort toolbar.
-3. Assign the detected **Button 2** to **Home** on the phone.
-4. Open an app, click PhonePort Home again and verify the Home Screen appears.
-
-Right-click inside the phone picture invokes the same assigned action. Right-click in the bars or window chrome opens the PC menu. Use a left-button drag to scroll a list; release and verify movement. Use the assigned button for Home; it is one pulse and does not depend on gesture timing.
+Right-click inside the phone picture sends Button 2. It goes Home only after that mapping, which is optional from 1.0.3 (right-click the picture instead of clicking Home while the phone waits for the button). Right-click in the bars or window chrome opens the PC menu. Use a left-button drag to scroll a list; release and verify movement. Use the Home button for Home; it does not depend on gesture timing.
 
 **Checkpoint:** click, exact text, list drag, Home and return to PC all work on this phone.
 
@@ -158,14 +153,14 @@ Use `iosctl` where your environment permits its desktop input, or your supported
 | Click a harmless target | The expected screen opens |
 | Click Search and type `Bluetooth` | That exact text appears |
 | Drag a list and release | The list scrolls; dragging stops |
-| Invoke the mapped Home action | The Home Screen appears |
+| Click Home in the toolbar | The Home Screen appears |
 | Click a PC text field and type | Text goes to Windows |
 
 Observe, act once, observe again. Allow roughly 600–700 ms initially; animations and longer text can take more time. From 1.0.2, `iosctl` input reaches PhonePort in the background, so the user can keep working in another window; the PhonePort window must only not be minimized. With another desktop tool, keep focus inside the video until input finishes. If the result is uncertain, inspect it before choosing the next action. Do not retry automatically or infer task success from changed pixels alone.
 
 Before typing, confirm the text field shows a cursor. With no field focused, iOS treats a hardware keyboard as a navigation keyboard: Space and Enter activate the focused control. Some iOS apps ignore typed digits; the iOS Calculator accepted taps on its keys but not digits typed on the keyboard.
 
-Text supports US ASCII, Enter, Backspace, Tab and arrows. General shortcuts and Unicode are unsupported. Ctrl+V supports up to 1,024 ASCII characters; test paste and wheel separately if needed. Some agent tools type through the clipboard.
+Text supports US ASCII, Enter, Backspace, Tab and arrows; from 1.0.3 also the accented letters and symbols the iPhone's U.S. keyboard types with Option (é, ñ, ü, ç, curly quotes, dashes, €), Ctrl as the phone's Command key, and Escape, Delete, Home, End, Page Up and Page Down. Emoji and other scripts are refused. Ctrl+V types up to 4,096 characters (1,024 before 1.0.3); test paste and wheel separately if needed. Some agent tools type through the clipboard.
 
 Save a brief local handoff in `$workDir\.local`: PhonePort version, adapter, phone model/iOS version, desktop tool, and each test's result. Keep device identifiers and phone screenshots out of public issues and commits.
 
@@ -202,7 +197,7 @@ An idle screen can exceed the normal one-second image limit. `iosctl --pid PID '
 | `someone is using the phone` from `iosctl` | The user has PhonePort in front and is using the PC. Stop and ask the user; input is accepted again once another window is in front |
 | Clicks miss | Recalculate picture bounds, DPI scale and overlay positions |
 | Typing stops or goes elsewhere | Restore the intended field and video focus, then inspect before continuing |
-| Home opens the PC menu | Use the toolbar or click inside the picture; verify Button 2 mapping |
+| Home opens the PC menu | Use the toolbar Home button; right-click Home needs the Button 2 mapping |
 | Frame is stale or wrong PID | Run `--doctor`; inspect an idle image with `snapshot`, then obtain a fresh observation before input |
 | Agent sees but cannot click | Use iosctl where permitted, or supply a supported native desktop-input tool |
 

@@ -115,7 +115,7 @@ static class Doctor {
         if(now-Frames.Number(m,"received_tick_ms")>1000 || now-Frames.Number(m,"decoded_tick_ms")>1000)
             return Result("idle_image","Use snapshot PATH.png to inspect the retained image. For input or result verification, obtain a fresh shot or use your live desktop tool.");
         Frames.Validate(m,pid,now);
-        return Result("ready","Use preflight, then observe, act once and verify. Physical input and Button 2 Home mapping still require a phone check.",true);
+        return Result("ready","Use preflight, then observe, act once and verify. Physical input and Home still require a phone check.",true);
     }
     internal static int Select(int[] candidates,int requested) {
         if(requested!=0) {

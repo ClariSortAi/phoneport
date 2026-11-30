@@ -25,7 +25,8 @@ struct Settings {
     bool showStatus = false;
     bool alwaysOnTop = false;
     bool allowH265 = true;
-    std::string macAddress;                  // "aa:bb:cc:dd:ee:ff"; AirPlay device id
+    bool muteSound = false;                  // View > Mute iPhone sound: the PC's speakers only, not recordings
+    std::string macAddress;                 // "aa:bb:cc:dd:ee:ff"; AirPlay device id
     std::string controlPhone;                // BLE peer fingerprint of the phone last controlled
     std::string controlSender;               // matching AirPlay sender fingerprint
     std::string controlPairs;                // every chosen phone: "sender=phone;sender=phone", newest first

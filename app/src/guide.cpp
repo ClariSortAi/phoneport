@@ -119,6 +119,10 @@ struct Guide::Impl {
         const std::wstring settingsHint =
             L"\n\nClick Open network settings, open the network's properties and set Network profile type to "
             L"Private network.";
+        // Not a step: the toolbar's Home needs no setup, and nothing waits for this.
+        const std::wstring rightClickHome =
+            L"Optional, to make right-click go Home: on the iPhone, open AssistiveTouch › Pointer Devices › Devices › this PC › "
+            L"Customize Additional Buttons, right-click the phone picture here, and assign Button 2 to Home.";
         const std::wstring bodies[kSteps] = {
             state.networkBlocking
                 ? state.networkNote + settingsHint
@@ -130,9 +134,9 @@ struct Guide::Impl {
             L"3. On the iPhone, open Settings › Bluetooth and tap this PC under Other Devices.",
             state.chosen ? L"Start Screen Mirroring from that phone to finish this step."
                          : L"Pick the phone you are mirroring.",
-            L"Click a button in the phone picture, then type. Click any other window to give the keyboard back to "
-            L"Windows.\n\nFor a Home button: on the iPhone, open AssistiveTouch › Devices › this PC › "
-            L"Customize Additional Buttons, press Home in the toolbar here, and assign Button 2 to Home.",
+            L"Click a button in the phone picture, then type. Ctrl works as the iPhone's Command key, and Home in "
+            L"the toolbar goes to the Home Screen. Click any other window to give the keyboard back to Windows.\n\n" +
+                rightClickHome,
         };
         const std::wstring results[kSteps] = {
             L"On " + state.addresses +
@@ -170,6 +174,10 @@ struct Guide::Impl {
             if (done[i]) {
                 height += Dip(3);
                 height += Add(dc, results[i], text, ui::kTextDim, textLeft, top + height, textWidth);
+                if (i == kSteps - 1) {
+                    height += Dip(8);
+                    height += Add(dc, rightClickHome, text, ui::kTextFaint, textLeft, top + height, textWidth);
+                }
                 if (i == 0 && !state.networkNote.empty()) {
                     height += Dip(8);
                     height += Add(dc, state.networkNote, text, ui::kWarn, textLeft, top + height, textWidth);

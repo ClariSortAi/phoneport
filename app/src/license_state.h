@@ -22,7 +22,7 @@ enum class Kind {
     NotStore,  // not installed from the Store, or no answer yet: no licensing UI
     Full,      // bought
     Trial,     // free trial, still running
-    Inactive,  // the Store says the license is not active: the trial has ended
+    Inactive,  // the trial has ended: the Store says so, or its end date passed kTrialGrace ago
 };
 
 struct State {
@@ -33,6 +33,14 @@ struct State {
 // Fails open: an answer that is missing, or a license the Store did not issue,
 // never locks anything. Only an active-false license from the Store does.
 State Map(const Answer& answer, int64_t now);
+
+// How long after a trial's own end date the Store may still call it active before PhonePort
+// locks. Measured 2026-11-30: a copy left open kept getting active=1 trial=1 with an end date
+// four days old, so the Store's active flag alone never ends a trial in a running app.
+// Microsoft Learn ("Implement a trial version of your app"): a trial that expires while the
+// app runs is the app's to handle. The Store is asked every 10 minutes in that hour, so a
+// purchase is seen before the lock.
+constexpr int64_t kTrialGrace = 60 * 60;
 
 // What this run has learned from the Store. Pure: main.cpp keeps one, records each read
 // and purchase outcome in it and asks it for the state to show.
@@ -47,11 +55,12 @@ struct Tracker {
     // because a read right after a purchase can still return the old license.
     void RecordPurchase(bool owned);
     // Full after a purchase or before any successful read; otherwise the last answer mapped
-    // at `now`. The local clock alone never locks: a trial past its expiry stays a trial
-    // with 0 days left until the Store says otherwise.
+    // at `now`. A Store trial past its own end date stays a trial with 0 days left for
+    // kTrialGrace, then it is Inactive, whatever the Store's active flag says.
     State Current(int64_t now) const;
     // True when the last answer is a Store trial whose expiry the local clock has passed, so
     // the Store must be asked; then again at most every 10 minutes until it answers otherwise.
+    // This goes on after the lock: a purchase made in the Store app is then seen and unlocks.
     bool TakeExpiryCheck(int64_t now);
     // True when this copy came from the Store: a successful read had a Store SKU, or a
     // purchase went through in this run. A failed read, or none yet, is not proof.
@@ -69,8 +78,9 @@ inline bool AllowsService(Kind kind) {
 
 const char* KindName(Kind kind);
 
-// --selftest-license <trial:N|expired|licensed>: the answer the Store would give.
-// N is 1 to 365 days. Nothing else is accepted.
+// --selftest-license <trial:N|expired|overdue|licensed>: the answer the Store would give.
+// N is 1 to 365 days. `overdue` is a trial the Store still calls active a day after its end
+// date. Nothing else is accepted.
 std::optional<Answer> ParseSelfTest(const std::wstring& value, int64_t now);
 
 }  // namespace store_license

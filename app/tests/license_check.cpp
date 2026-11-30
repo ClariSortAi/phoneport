@@ -103,6 +103,9 @@ void CheckSelfTestParser() {
     Check(ParseSelfTest(L"trial:365", kNow).has_value(), "trial:365 accepted");
     const auto expired = ParseSelfTest(L"expired", kNow);
     Check(expired && Map(*expired, kNow).kind == Kind::Inactive, "expired maps to inactive");
+    const auto overdue = ParseSelfTest(L"overdue", kNow);
+    Check(overdue && overdue->isActive && overdue->isTrial && Map(*overdue, kNow).kind == Kind::Trial,
+          "overdue is what the Store was seen to answer: active, trial, end date passed");
     const auto licensed = ParseSelfTest(L"licensed", kNow);
     Check(licensed && Map(*licensed, kNow).kind == Kind::Full, "licensed maps to full");
     for (const wchar_t* bad : {L"", L"trial", L"trial:", L"trial:0", L"trial:366", L"trial:1000", L"trial:-1",
@@ -176,6 +179,44 @@ void CheckTracker() {
     counting.Record(StoreAnswer(false, true, kNow + 3 * kDay));
     Check(counting.Current(kNow + 3 * kDay + 700).kind == Kind::Inactive, "Store confirms the trial ended: locked");
     Check(!counting.TakeExpiryCheck(kNow + 4 * kDay), "after the Store's answer: no more checks");
+
+    // Measured 2026-11-30: the Store kept answering active=1 trial=1 four days after the
+    // trial's end date. The end date locks after kTrialGrace; the Store's flag does not hold it open.
+    using store_license::kTrialGrace;
+    const int64_t end = kNow + 3 * kDay;
+    Tracker stale;
+    stale.Record(StoreAnswer(true, true, end));
+    Check(stale.Current(end + kTrialGrace - 1).kind == Kind::Trial, "inside the grace hour: still the trial");
+    Check(stale.Current(end + kTrialGrace - 1).daysLeft == 0, "inside the grace hour: ends today");
+    Check(stale.Current(end + kTrialGrace).kind == Kind::Inactive, "an hour past the end date: locked");
+    Check(stale.TakeExpiryCheck(end + kTrialGrace), "locked by the date: the Store is still asked");
+    stale.Record(StoreAnswer(true, true, end));  // the Store's stale answer, again
+    Check(stale.Current(end + 4 * kDay).kind == Kind::Inactive, "the Store repeats active, trial: stays locked");
+    Check(stale.TakeExpiryCheck(end + 4 * kDay), "days later: the Store is still asked every 10 minutes");
+    Check(!store_license::AllowsService(stale.Current(end + 4 * kDay).kind), "locked by the date: the service stops");
+    Check(Unlocked(stale.Current(end + 4 * kDay).kind, StoreAnswer(true, false, 0)),
+          "bought while locked by the date: thank-you");
+    stale.Record(StoreAnswer(true, false, 0));
+    Check(stale.Current(end + 4 * kDay).kind == Kind::Full, "bought while locked by the date: full");
+    Tracker extended;
+    extended.Record(StoreAnswer(true, true, end));
+    extended.Record(StoreAnswer(true, true, end + 7 * kDay));  // the Store moved the end date
+    Check(extended.Current(end + 2 * kDay).kind == Kind::Trial, "a later end date from the Store: the trial goes on");
+    Tracker failedLate;
+    failedLate.Record(StoreAnswer(true, true, end));
+    failedLate.Record(failed);
+    Check(failedLate.Current(end + 2 * kDay).kind == Kind::Inactive, "a failed read does not hold an ended trial open");
+    Tracker unlimited;
+    unlimited.Record(StoreAnswer(true, true, 253402214400));
+    Check(unlimited.Current(kNow + 400 * kDay).kind == Kind::Trial, "a trial without an end date never locks by the clock");
+    Tracker paid;
+    paid.Record(StoreAnswer(true, false, kNow - 30 * kDay));
+    Check(paid.Current(kNow).kind == Kind::Full, "a bought copy never locks by a date");
+    Tracker local;
+    Answer localOverdue = StoreAnswer(true, true, kNow - 30 * kDay);
+    localOverdue.fromStore = false;
+    local.Record(localOverdue);
+    Check(local.Current(kNow).kind == Kind::NotStore, "a copy the Store did not issue never locks by a date");
 }
 
 // Help > Rate PhonePort… and its one-time line (rating.h).

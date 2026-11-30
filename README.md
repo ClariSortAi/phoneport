@@ -16,7 +16,7 @@ The Store offers a 7-day free trial, then a one-time purchase. Once it is instal
 
 The window has one row of controls: a phone button, Home, Screenshot, Record, Full screen and Menu. A setup guide opens beside the picture on a first launch. Screenshot (F8) saves a PNG and Record (F9) saves an MP4 at a constant frame rate. It keeps working when the PC's network changes, moves sound to a new default playback device, rebuilds its picture after a graphics driver reset and saves a crash report if it stops. The [changelog](app/CHANGELOG.md) lists what was tested, what wasn't, and the known issues, along with earlier releases.
 
-Setting this up with Claude Code or Codex? Give it [FOR-AGENTS.md](FOR-AGENTS.md). It walks through installation, pairing, Home setup and the final agent-operated test.
+Setting this up with Claude Code or Codex? Give it [FOR-AGENTS.md](FOR-AGENTS.md). It walks through installation, pairing, a Home check and the final agent-operated test.
 
 You need a 64-bit Windows 11 PC, an iPhone on the same reachable network, and a Bluetooth adapter that supports BLE peripheral mode. The native control path has been tested on Windows 11 with a MediaTek adapter. Mirroring also supports iPad and Mac senders; Bluetooth input has been tested with an iPhone.
 
@@ -25,7 +25,7 @@ The setup guide beside the picture walks through these steps and ticks each one 
 1. Connect the PC to the same network as the iPhone, and make sure Windows treats it as a Private network. The Store install lets PhonePort through Windows Firewall on private networks.
 2. On the iPhone, open Control Center > Screen Mirroring and choose the receiver name shown in PhonePort.
 3. Turn on Settings > Accessibility > Touch > AssistiveTouch.
-4. In PhonePort, click the phone button, which reads **Pair Bluetooth** until a phone is paired. Pair the PC from the iPhone's main Settings > Bluetooth screen, then click the phone button again and choose the phone.
+4. In PhonePort, click the phone button, which reads **Pair Bluetooth** at first. Pair the PC from the iPhone's main Settings > Bluetooth screen, then click the phone button again and choose the phone.
 5. Click a control inside the mirrored phone. You can now use the mouse and keyboard there.
 
 The app remembers each Bluetooth phone you choose and the AirPlay sender it belongs to. With more than one iPhone paired, control follows whichever of them is mirroring. Run one receiver at a time. Pairing details and recovery steps are in [Native control](app/NATIVE-CONTROL.md).
@@ -37,16 +37,16 @@ The app remembers each Bluetooth phone you choose and the AirPlay sender it belo
 | Tap or select | Left-click inside the phone picture |
 | Type | Click a phone text field, then type |
 | Scroll a list | Drag with the left button held, or use the vertical wheel/trackpad |
-| Go Home | Use the Home button or right-click after assigning Button 2 to Home |
+| Go Home | Home button in the toolbar (it sends Command+H) |
 | Return to Windows | Click another application |
 | Take a screenshot | Screenshot button or F8; saved in `Pictures\PhonePort` and copied to the clipboard |
 | Record the screen | Record button or F9, and again to stop; saved as an MP4 in `Videos\PhonePort` |
 | Open PhonePort settings | Menu button, the Alt key, or right-click outside the phone picture |
 | Full screen | Full screen button, F11 or Alt+Enter; Escape leaves full screen |
 
-For Home, open AssistiveTouch > Devices > your PC > Customize Additional Buttons on the phone. Click **Home** in PhonePort, then assign the detected Button 2 to **Home**. Dragging up from the bottom edge also goes Home.
+From 1.0.3, the Home button sends Command+H, which works as soon as the phone is paired. Right-click inside the picture sends the accessory's Button 2. To make it go Home as well, open AssistiveTouch > Pointer Devices > Devices > your PC > Customize Additional Buttons on the phone, right-click the picture in PhonePort and assign the detected Button 2 to **Home**. Dragging up from the bottom edge also goes Home.
 
-Text input supports US ASCII. Explicit Ctrl+V accepts up to 1,024 ASCII characters, including tabs and newlines. Paste and wheel input still need separate live checks. Unicode input and general keyboard shortcuts are not supported. Input goes only to the selected phone when more than one is paired. PhonePort was tried with two iPhones paired at once; [Native control](app/NATIVE-CONTROL.md#verification-and-troubleshooting) lists what was seen and the two cases still untested.
+From 1.0.3, Ctrl works as the phone's Command key: Ctrl+C, X, A, Z, F and so on, Ctrl+H for Home and Ctrl+Space for Search. Ctrl+V types the PC clipboard's text into the phone; Ctrl+Shift+V pastes the phone's own clipboard. Shift with the arrows selects, Ctrl+Left and Ctrl+Right move by word, Ctrl+Backspace deletes a word, and Home and End go to the start and end of the line. Typing and pasting take US ASCII plus the accented letters and symbols the iPhone's U.S. keyboard types with Option (é, ñ, ü, ç, curly quotes, dashes, € and others), up to 4,096 characters per paste. Emoji and other scripts are refused, and the status bar names the character that stopped the text. The iPhone's hardware keyboard layout must be U.S. On 2026-11-30 these shortcuts and characters were sent to an iPhone 11 and did what this paragraph says; the [changelog](app/CHANGELOG.md) lists what was tried and what was not. Ctrl+V of a long PC clipboard and wheel input still need separate live checks. Input goes only to the selected phone when more than one is paired. PhonePort was tried with two iPhones paired at once; [Native control](app/NATIVE-CONTROL.md#verification-and-troubleshooting) lists what was seen and the two cases still untested.
 
 ## Using a desktop agent
 

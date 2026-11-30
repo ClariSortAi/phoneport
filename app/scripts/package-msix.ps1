@@ -57,7 +57,7 @@ if (-not $Version) {
     $Version = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
 }
 Test-PackageVersion $Version -AllowZeroMajor:$AllowZeroMajor
-if (-not $SourceUrl) { $SourceUrl = "https://github.com/ClariSortAi/airwindows/releases/tag/v$productVersion" }
+if (-not $SourceUrl) { $SourceUrl = "https://github.com/ClariSortAi/phoneport/releases/tag/v$productVersion" }
 
 if (-not $OutDir) { throw 'Pass -OutDir <new folder>; output is never overwritten.' }
 $OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)

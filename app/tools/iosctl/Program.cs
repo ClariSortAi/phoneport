@@ -74,13 +74,7 @@ sealed class Plan {
         if(!Double.TryParse(c.Args[i],NumberStyles.Float,CultureInfo.InvariantCulture,out n) || Double.IsNaN(n) || Double.IsInfinity(n) || n<low || n>high || (integer && n!=Math.Truncate(n)))throw new ArgumentException("Invalid "+c.Name+" argument "+(i+1));
         return n;
     }
-    internal static ushort Key(string name) {
-        switch(name.ToLowerInvariant()) {
-            case "enter":case "return":return 13;case "tab":return 9;case "back":case "backspace":return 8;
-            case "left":return 37;case "up":return 38;case "right":return 39;case "down":return 40;case "space":return 32;
-            default:throw new ArgumentException("Unsupported key: "+name);
-        }
-    }
+    internal static PhoneKeys.Press Key(string name) { return PhoneKeys.Parse(name); }
     static List<string[]> Bounded(string script) {
         if(script.Length>16384)throw new ArgumentException("Command batch is too long");
         return Tokenize(script);
@@ -105,7 +99,7 @@ sealed class Plan {
                 case "go":Count(c,1,1);action=true;break;
                 case "type":
                     Count(c,1,1);c.Args[0]=c.Args[0].Replace("\r\n","\n").Replace('\r','\n');
-                    if(c.Args[0].Length==0 || c.Args[0].Length>1024 || c.Args[0].Any(ch=>ch!='\t' && ch!='\n' && (ch<32 || ch>126)))throw new ArgumentException("type accepts 1-1024 US ASCII characters, tab and newline");
+                    PhoneKeys.CheckText(c.Args[0],"");
                     action=true;break;
                 case "key":Count(c,1,1);Key(c.Args[0]);action=true;break;
                 case "hold":Count(c,1,1);Range(c,0,0,350,true);break;
@@ -286,7 +280,11 @@ static class Program {
                     switch(c.Name) {
                         case "tap":desktop.Tap(c.N(0),c.N(1));break;
                         case "go":var point=targets.Get(c.Args[0],frame);desktop.Tap(point[0],point[1]);break;
-                        case "home":desktop.Tap(frame.Width/2.0,frame.Height/2.0,true);break;
+                        case "home":
+                            bool chord=desktop.Home(frame.Width/2.0,frame.Height/2.0);
+                            Output(new{command=c.Name,status="submitted",sent=chord?"command+h":"button2",physical_result="verify_by_observation"});
+                            if(!chord)Console.Error.WriteLine(Frames.Json.Serialize(new{status="warning",message="This PhonePort is older than 1.0.3, so Home went as Button 2, which goes Home only when it is mapped to Home in AssistiveTouch"}));
+                            Idle(pid,session);continue;
                         case "move":desktop.Move(c.N(0),c.N(1));break;
                         case "down":desktop.Down(c.N(0),c.N(1));break;
                         case "up":desktop.Up(c.N(0),c.N(1));break;
@@ -294,7 +292,10 @@ static class Program {
                         case "page":
                             bool right=c.Args[0]=="right";desktop.Swipe(frame.Width*(right?.88:.12),frame.Height*.78,frame.Width*(right?.12:.88),frame.Height*.78,180,hold<0?300:hold,true);break; // Home Screen paging needs the dwell
                         case "type":desktop.Type(c.Args[0]);break;
-                        case "key":desktop.Press(Plan.Key(c.Args[0]));break;
+                        case "key":
+                            var press=Plan.Key(c.Args[0]);
+                            if(press.Vk!=0)desktop.Press(press.Vk);else desktop.Shortcut(press.Usage,press.Modifiers);
+                            break;
                     }
                     Output(new{command=c.Name,status="submitted",physical_result="verify_by_observation"});
                 }
@@ -313,6 +314,8 @@ static class Program {
     }
     static int Main(string[] args) {
         try {
+            // Results name characters outside ASCII (a refused "П"); the console code page would print "?".
+            Console.OutputEncoding=new System.Text.UTF8Encoding(false);
             if(args.Length==1 && args[0]=="--self-test")return Tests.Run();
             if(args.Length>=1 && args[0]=="--doctor") {
                 int selected=0;
