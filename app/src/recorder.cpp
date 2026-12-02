@@ -298,7 +298,7 @@ private:
     int64_t SlotAt(int64_t fileTicks) const { return fileTicks <= 0 ? 0 : (fileTicks * s_.fps + kTicksPerSecond / 2) / kTicksPerSecond; }
     int64_t StillDueTicks() const;
     bool WriteFrame(const VideoItem& picture);
-    bool FillStillSlots(int64_t upToSlot);
+    bool FillStillSlots(int64_t upToSlot, bool closing = false);
     bool KeepAudioNear();
     bool WriteAudio(const int16_t* pcm, size_t frames);
     bool PadSilenceTo(int64_t ticks);
@@ -511,7 +511,25 @@ bool Worker::OnAudio(AudioItem&& sound) {
         return true;
     }
     const int64_t arrival = sound.ticks - origin_;
-    if (arrival > AudioClock() + kAudioLateTicks && !PadSilenceTo(arrival)) return false;
+    const int64_t clock = AudioClock();
+    // Only pad silence for genuine gaps (> 250 ms), not gradual 50-100 ppm crystal skew,
+    // and trim excess samples if the sender's clock runs ahead of PC QPC by > 150 ms.
+    if (arrival > clock + kAudioLateTicks) {
+        const int64_t gap = arrival - clock;
+        if (gap > kTicksPerSecond / 4) {
+            if (!PadSilenceTo(arrival)) return false;
+        } else {
+            // Tiny drift pad (<= 10 ms) absorbs crystal skew gently instead of a 150 ms dropout.
+            const int64_t nudge = std::min<int64_t>(gap, kTicksPerSecond / 100);
+            if (!PadSilenceTo(clock + nudge)) return false;
+        }
+    } else if (clock > arrival + kAudioLateTicks) {
+        const size_t excess = static_cast<size_t>(std::min<int64_t>(
+            TicksToSamples(std::min<int64_t>(clock - arrival, kTicksPerSecond / 100)),
+            static_cast<int64_t>(sound.Frames())));
+        if (excess >= sound.Frames()) return true;
+        return WriteAudio(sound.pcm.data() + excess * kAudioChannels, sound.Frames() - excess);
+    }
     return WriteAudio(sound.pcm.data(), sound.Frames());
 }
 
@@ -566,8 +584,16 @@ bool Worker::OnStill() {
     return FillStillSlots(closedBefore) && KeepAudioNear();
 }
 
-bool Worker::FillStillSlots(int64_t upToSlot) {
-    while (Frames() < upToSlot) {
+bool Worker::FillStillSlots(int64_t upToSlot, bool closing) {
+    // Bound a single still-catchup burst (e.g. after PC sleep/hibernate) and check
+    // stopRequested so Stop() never hits its 30 s detach timeout.
+    const int64_t maxCatchup = static_cast<int64_t>(s_.fps) * 5;
+    const int64_t limit = std::min(upToSlot, Frames() + maxCatchup);
+    int written = 0;
+    while (Frames() < limit) {
+        if (!closing && (written++ & 15) == 0 && !s_.active.load()) {
+            break;
+        }
         if (!WriteFrame(last_)) return false;
     }
     return true;
@@ -597,8 +623,7 @@ std::wstring Worker::NextPath() {
     while (nextIndex_ <= kMaxFileIndex) {
         const int index = nextIndex_++;
         std::wstring path = index == 1 ? stem + L".mp4" : stem + L" (" + std::to_wstring(index) + L").mp4";
-        // A name whose attributes cannot be read is tried anyway: creating the file then reports the real error.
-        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return path;
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND) return path;
     }
     return {};
 }
@@ -608,7 +633,7 @@ std::wstring Worker::DiscardFile(const std::wstring& path) {
     writer_.Reset();
     if (DeleteFileW(path.c_str())) return {};
     const DWORD error = GetLastError();
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return {};   // the open never created it
+    if (error == ERROR_FILE_NOT_FOUND) return {};
     return L" " + StepError({HRESULT_FROM_WIN32(error), L"DeleteFile"}) + L".";
 }
 
@@ -711,7 +736,7 @@ bool Worker::OpenFile(const VideoItem& first) {
 bool Worker::CloseFile(int64_t endSessionTicks, RecorderNotice& finished) {
     // The file ends on the frame boundary nearest the moment it was closed. A still tail is filled
     // like any other still stretch, which gives it its real length.
-    if (!FillStillSlots(SlotAt(endSessionTicks - origin_))) return false;
+    if (!FillStillSlots(SlotAt(endSessionTicks - origin_), true)) return false;
     if (!PadSilenceTo(SlotTicks(Frames()))) return false;
     const HRESULT hr = writer_->Finalize();
     if (FAILED(hr)) {
@@ -909,7 +934,6 @@ double Recorder::Seconds() const {
 void Recorder::PushVideo(const RecorderFrame& frame) {
     const std::shared_ptr<Session> session = impl_->Current();
     if (!session || !session->active.load()) return;
-    const int64_t ticks = session->Ticks();
     const int width = frame.width & ~1, height = frame.height & ~1;
     try {
         std::vector<uint8_t> pixels;
@@ -943,8 +967,9 @@ void Recorder::PushVideo(const RecorderFrame& frame) {
                 if (session->spare.size() < kSpareBuffers) session->spare.push_back(std::move(pixels));
                 return;
             }
+            // Sample ticks under the lock so video queue timestamps stay monotonic.
             VideoItem item;
-            item.ticks = ticks;
+            item.ticks = session->Ticks();
             item.width = width;
             item.height = height;
             item.nv12 = std::move(pixels);

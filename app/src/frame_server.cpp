@@ -73,11 +73,10 @@ bool ToRgb(const AVFrame* source, std::vector<uint8_t>& output, int& width, int&
     return true;
 }
 
-bool ToPpm(const AVFrame* source, std::vector<uint8_t>& output) {
+bool ToRgbAndPpmHeader(const AVFrame* source, std::vector<uint8_t>& rgb, std::string& ppmHeader) {
     int width = 0, height = 0;
-    if (!ToRgb(source, output, width, height)) return false;
-    const std::string header = "P6\n" + std::to_string(width) + " " + std::to_string(height) + "\n255\n";
-    output.insert(output.begin(), header.begin(), header.end());
+    if (!ToRgb(source, rgb, width, height)) return false;
+    ppmHeader = "P6\n" + std::to_string(width) + " " + std::to_string(height) + "\n255\n";
     return true;
 }
 
@@ -133,7 +132,7 @@ struct FrameServer::Impl {
         return "{\"ok\":false,\"error\":\"" + std::string(reason) + "\",\"image_bytes\":0," + Status() + "}";
     }
 
-    std::string Snapshot(std::vector<uint8_t>& image) {
+    std::string Snapshot(std::vector<uint8_t>& rgb, std::string& ppmHeader) {
         FrameOwner copy;
         uint64_t gen, seq, received, decoded;
         std::string status;
@@ -144,29 +143,32 @@ struct FrameServer::Impl {
             copy.value = av_frame_clone(latest);
             gen = generation; seq = sequence; received = receivedMs; decoded = decodedMs;
         }
-        if (!copy.value || !ToPpm(copy.value, image)) {
-            image.clear();
+        if (!copy.value || !ToRgbAndPpmHeader(copy.value, rgb, ppmHeader)) {
+            rgb.clear();
+            ppmHeader.clear();
             std::lock_guard<std::mutex> lock(mutex);
             return Error("frame_conversion_failed");
         }
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (!Available() || gen != generation) {
-                image.clear();
+                rgb.clear();
+                ppmHeader.clear();
                 return Error("frame_invalidated");
             }
             status=Status();age=GetTickCount64()-received;
         }
+        const size_t imageBytes = ppmHeader.size() + rgb.size();
         return "{\"ok\":true," + status + ",\"generation\":" + std::to_string(gen) +
             ",\"sequence\":" + std::to_string(seq) + ",\"received_tick_ms\":" + std::to_string(received) +
             ",\"decoded_tick_ms\":" + std::to_string(decoded) + ",\"source_pts_ns\":" + std::to_string(copy.value->pts) +
             ",\"width\":" + std::to_string(copy.value->width) + ",\"height\":" + std::to_string(copy.value->height) +
-            ",\"format\":\"ppm\",\"image_bytes\":" + std::to_string(image.size()) +
+            ",\"format\":\"ppm\",\"image_bytes\":" + std::to_string(imageBytes) +
             ",\"frame_age_ms\":" + std::to_string(age) + ",\"frame_fresh\":" + (age<=kMaxAgeMs?"true":"false") + "}";
     }
 
     bool Complete(HANDLE pipe, OVERLAPPED& ov, BOOL immediate, DWORD timeout, DWORD* count) {
-        if (immediate) return true;
+        if (immediate) return GetOverlappedResult(pipe, &ov, count, FALSE) != FALSE;
         if (GetLastError() != ERROR_IO_PENDING) return false;
         HANDLE events[] = {stopEvent, ov.hEvent};
         if (WaitForMultipleObjects(2, events, FALSE, timeout) == WAIT_OBJECT_0 + 1)
@@ -176,48 +178,72 @@ struct FrameServer::Impl {
         return false;
     }
 
+    bool WriteSpan(HANDLE pipe, OVERLAPPED& ov, const uint8_t* data, size_t size, uint64_t deadline) {
+        size_t offset = 0;
+        while (offset < size && GetTickCount64() < deadline) {
+            ResetEvent(ov.hEvent);
+            DWORD transferred = 0;
+            const DWORD count = static_cast<DWORD>(std::min<size_t>(65536, size - offset));
+            if (!Complete(pipe, ov, WriteFile(pipe, data + offset, count, &transferred, &ov), 500, &transferred) || !transferred)
+                return false;
+            offset += transferred;
+        }
+        return offset == size;
+    }
+
     void Loop(PSECURITY_DESCRIPTOR security) {
         SECURITY_ATTRIBUTES sa{sizeof(sa), security, FALSE};
         const std::wstring name = L"\\\\.\\pipe\\AirWindows.Frames." + std::to_wstring(GetCurrentProcessId());
+        // Create the single pipe instance once and reuse it across clients: recreating
+        // with FILE_FLAG_FIRST_PIPE_INSTANCE per request fails if the previous client has
+        // not closed its handle yet, permanently killing the frame server.
+        HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 4096, 1000, &sa);
+        if (pipe == INVALID_HANDLE_VALUE) {
+            LOGE("[FRAMES] pipe creation failed: %lu", GetLastError());
+            LocalFree(security);
+            return;
+        }
+        HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!event) {
+            LOGE("[FRAMES] event creation failed");
+            CloseHandle(pipe);
+            LocalFree(security);
+            return;
+        }
         while (WaitForSingleObject(stopEvent, 0) != WAIT_OBJECT_0) {
-            HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 4096, 1000, &sa);
-            if (pipe == INVALID_HANDLE_VALUE) { LOGE("[FRAMES] pipe creation failed: %lu", GetLastError()); break; }
             OVERLAPPED ov{};
-            ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            if (!ov.hEvent) { CloseHandle(pipe); LOGE("[FRAMES] event creation failed"); break; }
+            ov.hEvent = event;
+            ResetEvent(event);
             DWORD transferred = 0;
             BOOL connected = ConnectNamedPipe(pipe, &ov);
             const DWORD connectError = connected ? ERROR_SUCCESS : GetLastError();
             const bool ready = connected || connectError == ERROR_PIPE_CONNECTED ||
                 (SetLastError(connectError), Complete(pipe, ov, FALSE, INFINITE, &transferred));
             if (ready && WaitForSingleObject(stopEvent, 0) != WAIT_OBJECT_0) {
-                std::vector<uint8_t> picture;
-                const std::string meta = Snapshot(picture);
+                std::vector<uint8_t> rgb;
+                std::string ppmHeader;
+                const std::string meta = Snapshot(rgb, ppmHeader);
                 const uint32_t length = static_cast<uint32_t>(meta.size());
-                std::vector<uint8_t> response(sizeof(length) + meta.size() + picture.size());
-                memcpy(response.data(), &length, sizeof(length));
-                memcpy(response.data() + sizeof(length), meta.data(), meta.size());
-                if (!picture.empty()) memcpy(response.data() + sizeof(length) + meta.size(), picture.data(), picture.size());
-                size_t offset = 0;
+                std::vector<uint8_t> prefix(sizeof(length) + meta.size() + ppmHeader.size());
+                memcpy(prefix.data(), &length, sizeof(length));
+                memcpy(prefix.data() + sizeof(length), meta.data(), meta.size());
+                if (!ppmHeader.empty()) memcpy(prefix.data() + sizeof(length) + meta.size(), ppmHeader.data(), ppmHeader.size());
                 const uint64_t deadline = GetTickCount64() + 1500;
-                while (offset < response.size() && GetTickCount64() < deadline) {
-                    ResetEvent(ov.hEvent);
-                    const DWORD count = static_cast<DWORD>(std::min<size_t>(65536, response.size() - offset));
-                    if (!Complete(pipe, ov, WriteFile(pipe, response.data() + offset, count, &transferred, &ov), 500, &transferred) || !transferred) break;
-                    offset += transferred;
-                }
+                bool sent = WriteSpan(pipe, ov, prefix.data(), prefix.size(), deadline);
+                if (sent && !rgb.empty()) sent = WriteSpan(pipe, ov, rgb.data(), rgb.size(), deadline);
                 // Client acknowledges full receipt. Avoid unbounded FlushFileBuffers.
-                if (offset == response.size()) {
+                if (sent) {
                     char ack = 0;
+                    transferred = 0;
                     ResetEvent(ov.hEvent);
                     Complete(pipe, ov, ReadFile(pipe, &ack, 1, &transferred, &ov), 500, &transferred);
                 }
             }
             DisconnectNamedPipe(pipe);
-            CloseHandle(ov.hEvent);
-            CloseHandle(pipe);
         }
+        CloseHandle(event);
+        CloseHandle(pipe);
         LocalFree(security);
     }
 };
@@ -252,7 +278,7 @@ void FrameServer::Stop() {
     auto& s = *impl_;
     if (s.worker.joinable()) { SetEvent(s.stopEvent); s.worker.join(); CloseHandle(s.stopEvent); s.stopEvent = nullptr; }
     std::lock_guard<std::mutex> lock(s.mutex);
-    s.active = false; s.Clear();
+    s.active = false; s.paused = false; s.Clear();
 }
 FrameStamp FrameServer::Stamp() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -264,7 +290,13 @@ void FrameServer::Publish(const AVFrame* frame, FrameStamp stamp) {
     // recordings inside the receiver use it too.
     std::lock_guard<std::mutex> lock(s.mutex);
     if (!s.active || s.paused || stamp.generation != s.generation) return;
-    if (s.latest && (s.latest->width != frame->width || s.latest->height != frame->height)) { s.Clear(); return; }
+    if (s.latest && (s.latest->width != frame->width || s.latest->height != frame->height)) {
+        // Dimensions changed without a prior OnVideoSize: advance generation and keep
+        // the new frame so a static rotated screen is immediately observable.
+        s.Clear();
+        s.width = frame->width;
+        s.height = frame->height;
+    }
     AVFrame* copy = av_frame_clone(frame);
     if (!copy) return;
     av_frame_free(&s.latest); s.latest = copy;
@@ -272,11 +304,13 @@ void FrameServer::Publish(const AVFrame* frame, FrameStamp stamp) {
 }
 void FrameServer::SetActive(bool active) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (impl_->active != active) { impl_->Clear(); impl_->active = active; impl_->paused = false; }
+    // Clear any stale pause unconditionally, including on takeover (active -> active).
+    if (impl_->active != active || impl_->paused) { impl_->Clear(); impl_->active = active; impl_->paused = false; }
 }
 void FrameServer::SetPaused(bool paused) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->paused = paused; impl_->Clear();
+    if (paused && !impl_->active) return;
+    if (impl_->paused != paused) { impl_->paused = paused; impl_->Clear(); }
 }
 void FrameServer::Invalidate() {
     std::lock_guard<std::mutex> lock(impl_->mutex); impl_->Clear();

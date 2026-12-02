@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Runtime.InteropServices;
 
 static class Vision {
     internal static byte[] Sample(Bitmap image) {
@@ -47,12 +48,21 @@ static class Vision {
         return result;
     }
     internal static object Grid(Bitmap image,int threshold) {
-        var columns=new int[image.Width];var rows=new int[image.Height];
-        for(int y=0;y<image.Height;y++)for(int x=0;x<image.Width;x++) {
-            var p=image.GetPixel(x,y);if((p.R+p.G+p.B)/3>threshold){columns[x]++;rows[y]++;}
-        }
-        return new { width=image.Width,height=image.Height,
-            columns=Runs(columns,Math.Max(1,image.Width*3/100),Math.Max(1,image.Height/100)),
-            rows=Runs(rows,Math.Max(1,image.Height*15/1000),Math.Max(1,image.Width/100)) };
+        int width=image.Width,height=image.Height;
+        var columns=new int[width];var rows=new int[height];
+        var bits=image.LockBits(new Rectangle(0,0,width,height),ImageLockMode.ReadOnly,PixelFormat.Format24bppRgb);
+        try {
+            byte[] row=new byte[width*3];
+            for(int y=0;y<height;y++) {
+                Marshal.Copy(IntPtr.Add(bits.Scan0,y*bits.Stride),row,0,row.Length);
+                for(int x=0;x<width;x++) {
+                    int p=x*3;
+                    if((row[p]+row[p+1]+row[p+2])/3>threshold){columns[x]++;rows[y]++;}
+                }
+            }
+        } finally { image.UnlockBits(bits); }
+        return new { width=width,height=height,
+            columns=Runs(columns,Math.Max(1,width*3/100),Math.Max(1,height/100)),
+            rows=Runs(rows,Math.Max(1,height*15/1000),Math.Max(1,width/100)) };
     }
 }

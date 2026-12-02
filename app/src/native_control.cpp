@@ -19,7 +19,7 @@ namespace {
 // the user maps it in AssistiveTouch. If the device test shows Command+H does not go Home,
 // return to Button 2 here: hid.HomeButton(); and the log line says so.
 void SendHome(NativeHidBackend& hid) {
-    hid.PressKey(keys::kH, keys::kCommand);
+    hid.PressKey(keys::kH, keys::kCommand, false);
     LOGI("[CONTROL] Home submitted as Command+H");
 }
 }
@@ -44,8 +44,10 @@ struct NativeControl::Impl {
     bool selectRefused=false; // worker only: the last attempt to select the saved phone failed; logged once
     bool held=false;
     int pointerX=0,pointerY=0;
-    uint64_t pressedAt=0, holdExpires=0, holdLimit=0;
+    uint64_t pressedAt=0, holdLimit=0;
     uint64_t inspectAt=0;
+    uint64_t pairBannerUntil=0;
+    uint64_t lostBannerUntil=0;
     std::string loggedStatus; // last backend status written to the log while pairing
     std::atomic<bool> processing{false};
     IgnoredLog ignoredLog;    // which ignored inputs get a log line
@@ -55,8 +57,9 @@ struct NativeControl::Impl {
         const auto reason=WhyIgnored(focused,mirror,picture,state.ready);
         if(ignoredLog.ShouldLog(kind,reason,GetTickCount64()))LOGI("[INPUT] ignored: %s",IgnoredText(reason));
     }
-    void LogDiscarded() { // mutex held
-        if(queue.Size())LOGI("[INPUT] discarded %zu queued",queue.Size());
+    void LogDiscarded(size_t count = 0) { // mutex held
+        const size_t dropped = count ? count : queue.Size();
+        if(dropped)LOGI("[INPUT] discarded %zu queued",dropped);
     }
     void RefreshFocus() { // mutex held
         const bool usable = focused && mirror.Live() && picture && state.ready;
@@ -74,14 +77,15 @@ struct NativeControl::Impl {
         if (current) current->CancelInput();
         wake.notify_one();
     }
-    void DropInput() { // mutex held
-        LogDiscarded();
+    void DropInput(size_t preDiscarded = 0) { // mutex held
+        LogDiscarded(preDiscarded);
         queue.Focus(false); state.focused=false; stop=true;
     }
     void Close() { // worker only
         auto current = std::atomic_exchange(&backend,std::shared_ptr<NativeHidBackend>{});
         if (current) current->Shutdown(); // releases precede withdrawal
         held=false;
+        loggedStatus.clear();
         std::lock_guard<std::mutex> lock(mutex);
         DropInput(); state.ready=false; state.published=false; state.waiting=false; state.bound.clear(); state.peers.clear();
     }
@@ -96,7 +100,12 @@ struct NativeControl::Impl {
         auto current=std::atomic_load(&backend);if(current)current->Stop();held=false;
     }
     void Loop() {
-        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        try {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        } catch (const winrt::hresult_error& error) {
+            LOGE("[CONTROL] COM could not start on control thread (hr=0x%08x)", static_cast<uint32_t>(error.code()));
+            return;
+        }
         for (;;) {
             bool doPair,doDisconnect,doStop,quit,doReopen,doRefresh;
             std::string doBind;
@@ -107,24 +116,18 @@ struct NativeControl::Impl {
                 quit=quitting; doPair=pair; pair=false; doDisconnect=disconnect; disconnect=false;
                 doReopen=reopen; reopen=false; doRefresh=refresh; refresh=false;
                 doStop=stop; stop=false; doBind.swap(bind);
-                action=queue.Pop(GetTickCount64());
-                processing=action.has_value();
-                if(queue.LastFailure()==ControlQueue::Failure::Expired){
-                    LOGW("[INPUT] a queued action expired before it was sent; remaining input was discarded");
-                    DropInput();focused=false;state.message="Input stopped: queued action expired. Remaining input was discarded.";doStop=true;
-                }
             }
             struct ActionDone { std::atomic<bool>& flag; ~ActionDone(){flag=false;} } actionDone{processing};
             try {
                 if (quit) { Close(); break; }
                 if (doDisconnect) {
                     Close();
-                    {std::lock_guard<std::mutex> lock(mutex); state.message="Bluetooth control disconnected";}
+                    {std::lock_guard<std::mutex> lock(mutex); state.message="Bluetooth control disconnected"; pairBannerUntil=0; lostBannerUntil=0;}
                     // A Pair, Start or choice that arrived with the Disconnect still runs, on a fresh backend.
                     if (!doPair && !doReopen && doBind.empty()) continue;
                 }
                 auto current=std::atomic_load(&backend);
-                if (current && (doStop || (held && (!queue.Armed() || GetTickCount64()>=holdExpires || GetTickCount64()>=holdLimit)))) {
+                if (current && (doStop || (held && (!queue.Armed() || GetTickCount64()>=holdLimit)))) {
                     current->Stop(); held=false;
                 }
                 // doReopen: a remembered phone began to mirror. Its Bluetooth can only reach a
@@ -142,6 +145,7 @@ struct NativeControl::Impl {
                     if (doPair) {
                         std::lock_guard<std::mutex> lock(mutex);
                         state.message="Pairing is open for two minutes: on the iPhone, open Settings > Bluetooth and tap this PC";
+                        pairBannerUntil=GetTickCount64()+6000;
                     }
                 }
                 if (!current) continue;
@@ -152,17 +156,10 @@ struct NativeControl::Impl {
                     LOGI("[CONTROL] Selected phone %s; persistent publication; %s",doBind.c_str(),
                          link.wantedSender.empty()?"its mirror is not known yet":("remembered for mirror "+link.wantedSender).c_str());
                     state.pairs=link.pairs.Serialize();
-                    state.bound=doBind; state.message="Click the mirrored phone to control it; click elsewhere to return";
+                    state.bound=doBind; pairBannerUntil=0; lostBannerUntil=0;
+                    state.message="Click the mirrored phone to control it; click elsewhere to return";
                 }
                 current->Poll();
-                // While control is not ready, log every change in the backend's Bluetooth state
-                // (subscriptions, publication, diagnostics) so pairing is traceable. The read and write
-                // counters are left out (backend_status.h): a phone's battery read changed them alone.
-                bool ready; {std::lock_guard<std::mutex> lock(mutex); ready=state.ready;}
-                if (!ready) {
-                    auto status = StableBackendStatus(current->Status());
-                    if (status != loggedStatus) { loggedStatus = status; LOGI("[CONTROL] backend %s", status.c_str()); }
-                }
                 if (current->PublicationStopFailed()) {
                     // Throwing here repeated every 30 ms and never ended the backend.
                     LOGW("[CONTROL] Bluetooth publication could not stop; disconnecting");
@@ -171,6 +168,13 @@ struct NativeControl::Impl {
                 }
                 if (GetTickCount64() >= inspectAt || !doBind.empty() || doPair || doReopen || doRefresh) {
                     inspectAt=GetTickCount64()+250;
+                    // While control is not ready, log every change in the backend's Bluetooth state
+                    // at the 250 ms inspect cadence instead of 33 Hz.
+                    bool readyNow; {std::lock_guard<std::mutex> lock(mutex); readyNow=state.ready;}
+                    if (!readyNow) {
+                        auto status = StableBackendStatus(current->Status());
+                        if (status != loggedStatus) { loggedStatus = status; LOGI("[CONTROL] backend %s", status.c_str()); }
+                    }
                     auto view=current->Inspect();
                     std::string remembered;
                     bool release;
@@ -191,18 +195,24 @@ struct NativeControl::Impl {
                             LOGI("[CONTROL] Reconnected saved phone %s",remembered.c_str());
                             selectRefused=false;
                             std::lock_guard<std::mutex> lock(mutex);
-                            state.bound=remembered;state.message="Click the mirrored phone to control it; click elsewhere to return";
+                            state.bound=remembered; pairBannerUntil=0; lostBannerUntil=0;
+                            state.message="Click the mirrored phone to control it; click elsewhere to return";
                         } catch (const winrt::hresult_error& error) {
                             // Windows can refuse for a moment while it restores the phone's link (seen as
                             // 0x80070057 a third of a second after a drop). The next inspection tries again.
                             if(!selectRefused)LOGW("[CONTROL] Saved phone %s cannot be selected yet (hr=0x%08x); trying again",
                                 remembered.c_str(),static_cast<uint32_t>(error.code()));
                             selectRefused=true;
+                        } catch (const std::exception& error) {
+                            if(!selectRefused)LOGW("[CONTROL] Saved phone %s cannot be selected yet (%s); trying again",
+                                remembered.c_str(),error.what());
+                            selectRefused=true;
                         }
                     }
                     bool lost=false;
                     {
                         std::lock_guard<std::mutex> lock(mutex);
+                        const size_t prevPeerCount = state.peers.size();
                         state.peers.clear();
                         bool candidate=false; // a listed phone that could be the one on screen
                         for (auto& peer:view.peers) if (peer.absolute) {
@@ -210,6 +220,7 @@ struct NativeControl::Impl {
                             candidate=candidate || !elsewhere;
                             state.peers.push_back({peer.fingerprint,peer.name,elsewhere});
                         }
+                        if (state.peers.size() > prevPeerCount) pairBannerUntil = 0;
                         state.published=view.published;
                         const auto selected=UniqueSubscriber(state.peers,[&](const auto& peer){return peer.token==state.bound;});
                         const bool subscribed=!state.bound.empty() && view.bound==state.bound && selected!=state.peers.end();
@@ -224,9 +235,18 @@ struct NativeControl::Impl {
                         const bool nowLive=state.ready && mirror.Live() && picture;
                         const bool becameLive=nowLive && !live;
                         live=nowLive;
-                        if (lost) state.message="Phone disconnected. Waiting for the saved phone.";
-                        else if(becameLive)state.message="Click the mirrored phone to control it; click elsewhere to return";
+                        const uint64_t nowTick = GetTickCount64();
+                        const bool keepPairBanner = nowTick < pairBannerUntil;
+                        const bool keepLostBanner = nowTick < lostBannerUntil && state.waiting;
+                        if (lost) {
+                            state.message="Phone disconnected. Waiting for the saved phone.";
+                            lostBannerUntil = nowTick + 4000;
+                        }
+                        else if(becameLive) { pairBannerUntil=0; lostBannerUntil=0; state.message="Click the mirrored phone to control it; click elsewhere to return"; }
+                        else if(keepPairBanner) {}
+                        else if(keepLostBanner) {}
                         else if(subscribed && state.ready && mirror.running && mirror.paused)state.message="Mirroring is paused. Unlock the iPhone to continue.";
+                        else if(subscribed && state.ready && mirror.running && !mirror.paused && !picture)state.message="Mirroring resumed; waiting for picture.";
                         else if(subscribed && !nowLive)state.message="Bluetooth connected; mirror the selected iPhone";
                         // The phone on screen is a remembered one whose Bluetooth has not arrived. Do not
                         // ask for a choice: the phones listed meanwhile are other phones.
@@ -255,7 +275,32 @@ struct NativeControl::Impl {
                         continue;
                     }
                 }
-                if (action && queue.Valid(*action,GetTickCount64())) {
+                // Pop the next queued action AFTER Poll/Inspect so a slow BLE inspection never
+                // expires an already-popped action out of order.
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    action = queue.Pop(GetTickCount64());
+                    processing = action.has_value();
+                    if (queue.LastFailure() == ControlQueue::Failure::Expired) {
+                        LOGW("[INPUT] a queued action expired before it was sent; remaining input was discarded");
+                        DropInput(queue.LastDiscarded());
+                        focused = false;
+                        state.message = "Input stopped: queued action expired. Remaining input was discarded.";
+                        doStop = true;
+                    }
+                }
+                if (doStop) {
+                    current->Stop(); held = false;
+                }
+                if (action) {
+                    const uint64_t now = GetTickCount64();
+                    if (!queue.Valid(*action, now)) {
+                        if (now > action->deadline) {
+                            LOGW("[INPUT] action expired before dispatch; remaining input was discarded");
+                            FailedAction(action, "Input stopped: queued action expired. Remaining input was discarded.");
+                        }
+                        continue;
+                    }
                     const auto command=*action;
                     current->SetActionGuard([this,command]{return queue.Valid(command,GetTickCount64());});
                     if(held && (command.kind==ControlKind::Text || command.kind==ControlKind::Key || command.kind==ControlKind::Home || command.kind==ControlKind::Secondary || command.kind==ControlKind::ScrollUp || command.kind==ControlKind::ScrollDown)) {current->Stop();held=false;}
@@ -264,7 +309,6 @@ struct NativeControl::Impl {
                     case ControlKind::Point:
                         pointerX=command.x;pointerY=command.y;
                         current->Pointer(pointerX,pointerY,held,false);
-                        if(held)holdExpires=GetTickCount64()+2000;
                         break;
                     case ControlKind::Click:
                         current->TapAbsolute(command.x,command.y); held=false; break;
@@ -272,9 +316,9 @@ struct NativeControl::Impl {
                         LOGI("[CONTROL] Pointer down at %d,%d",command.x,command.y);
                         pointerX=command.x;pointerY=command.y;
                         current->Pointer(pointerX,pointerY,true,true); held=true;
-                        pressedAt=GetTickCount64();holdExpires=pressedAt+2000;holdLimit=pressedAt+10000; break;
+                        pressedAt=GetTickCount64();holdLimit=pressedAt+10000; break;
                     case ControlKind::Up:
-                        {const auto now=GetTickCount64();if(held && now<pressedAt+80)std::this_thread::sleep_for(std::chrono::milliseconds(pressedAt+80-now));}
+                        {const auto upNow=GetTickCount64();if(held && upNow<pressedAt+80)std::this_thread::sleep_for(std::chrono::milliseconds(pressedAt+80-upNow));}
                         if(command.x>=0 && command.y>=0){pointerX=command.x;pointerY=command.y;}
                         current->Pointer(pointerX,pointerY,false,false);held=false;LOGI("[CONTROL] Pointer released"); break;
                     case ControlKind::ScrollUp: case ControlKind::ScrollDown: {
@@ -284,7 +328,7 @@ struct NativeControl::Impl {
                         current->Swipe(command.x,start,command.x,start+(command.kind==ControlKind::ScrollUp?7000:-7000)); break;
                     }
                     case ControlKind::Text: current->Type(command.text,false); break;
-                    case ControlKind::Key: current->PressKey(command.key,command.modifiers); break;
+                    case ControlKind::Key: current->PressKey(command.key,command.modifiers,false); break;
                     case ControlKind::Home: SendHome(*current); break;
                     case ControlKind::Secondary: current->HomeButton(command.x,command.y);LOGI("[CONTROL] Right-click button2 pulse submitted");break;
                     }
@@ -311,6 +355,7 @@ void NativeControl::Start(const std::string& pairs,std::string rememberedPhone,s
     {std::lock_guard<std::mutex> lock(impl_->mutex);impl_->link.Start(pairs,rememberedPhone,rememberedSender,bootstrap);
       impl_->state.pairs=impl_->link.pairs.Serialize();impl_->pair=!impl_->link.wanted.empty();}
     if(!impl_->worker.joinable())impl_->worker=std::thread([this]{impl_->Loop();});
+    else impl_->wake.notify_one();
 }
 void NativeControl::Shutdown(){
     {std::lock_guard<std::mutex> lock(impl_->mutex);impl_->quitting=true;impl_->DropInput();}
@@ -339,13 +384,21 @@ void NativeControl::Focus(bool value){
 }
 void NativeControl::Mirror(bool value){
     // A session that starts or ends also clears a pause left by the session before it.
-    {std::lock_guard<std::mutex> lock(impl_->mutex);if(impl_->mirror.SetRunning(value)){impl_->DropInput();impl_->focused=false;}
-      if(!value)impl_->link.OnMirrorEnded();impl_->RefreshFocus();}
-    impl_->Cancel();
+    bool changed=false;
+    {std::lock_guard<std::mutex> lock(impl_->mutex);
+      changed=impl_->mirror.SetRunning(value);
+      if(changed){impl_->DropInput();impl_->focused=false;}
+      if(!value)impl_->link.OnMirrorEnded();
+      impl_->RefreshFocus();}
+    if(changed || !value)impl_->Cancel();
 }
 void NativeControl::Pause(bool value){
-    {std::lock_guard<std::mutex> lock(impl_->mutex);if(impl_->mirror.SetPaused(value)){impl_->DropInput();impl_->focused=false;}impl_->RefreshFocus();}
-    impl_->Cancel();
+    bool changed=false;
+    {std::lock_guard<std::mutex> lock(impl_->mutex);
+      changed=impl_->mirror.SetPaused(value);
+      if(changed){impl_->DropInput();impl_->focused=false;}
+      impl_->RefreshFocus();}
+    if(changed)impl_->Cancel();
 }
 void NativeControl::Picture(bool present,int width,int height,uint64_t generation){
     bool changed;
@@ -370,8 +423,11 @@ void NativeControl::Submit(ControlKind kind,int x,int y,unsigned char key,unsign
     bool failed;
     {std::lock_guard<std::mutex> lock(impl_->mutex);if(!impl_->queue.Armed()){impl_->NoteIgnored(kind);return;}
       failed=!impl_->queue.Push({kind,x,y,key,modifiers},GetTickCount64());
-      if(failed){impl_->DropInput();impl_->focused=false;impl_->state.message="Input stopped: queue capacity exceeded. Remaining input was discarded.";
-        LOGW("[INPUT] input queue full: input stopped and the remaining input was discarded");}}
+      if(failed){
+        impl_->DropInput(impl_->queue.LastDiscarded());impl_->focused=false;
+        impl_->state.message="Input stopped: queue capacity exceeded. Remaining input was discarded.";
+        LOGW("[INPUT] input queue full: input stopped and the remaining input was discarded");
+      }}
     if(failed)impl_->Cancel();
     impl_->wake.notify_one();
 }
@@ -381,8 +437,15 @@ void NativeControl::SubmitText(std::string text){
     {std::lock_guard<std::mutex> lock(impl_->mutex);if(!impl_->queue.Armed()){impl_->NoteIgnored(ControlKind::Text);return;}
       ControlAction action{ControlKind::Text};action.text=std::move(text);
       failed=!impl_->queue.Push(std::move(action),GetTickCount64());
-      if(failed){impl_->DropInput();impl_->focused=false;impl_->state.message="Input stopped: more than 4,096 characters were waiting to be typed. The rest was discarded.";
-        LOGW("[INPUT] input stopped: more than %zu characters were waiting to be typed; the rest was discarded",kTextLimit);}}
+      if(failed){
+        const bool textLimit = impl_->queue.LastFailure() == ControlQueue::Failure::TextLimit;
+        impl_->DropInput(impl_->queue.LastDiscarded());impl_->focused=false;
+        impl_->state.message = textLimit
+            ? "Input stopped: more than 4,096 characters were waiting to be typed. The rest was discarded."
+            : "Input stopped: queue capacity exceeded. Remaining input was discarded.";
+        LOGW("[INPUT] input stopped: %s; the rest was discarded",
+             textLimit ? "more than 4096 characters were waiting to be typed" : "input queue full");
+      }}
     if(failed)impl_->Cancel();impl_->wake.notify_one();
 }
 void NativeControl::NoteIgnored(ControlKind kind){
@@ -391,6 +454,10 @@ void NativeControl::NoteIgnored(ControlKind kind){
 void NativeControl::RejectInput(const std::string& message){
     {std::lock_guard<std::mutex> lock(impl_->mutex);impl_->DropInput();impl_->focused=false;impl_->state.message=message;}
     impl_->Cancel();
+}
+void NativeControl::NotifyInputError(const std::string& message){
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->state.message = message;
 }
 void NativeControl::Sender(const std::string& identity){
     uint64_t hash=14695981039346656037ull;for(unsigned char c:identity){hash^=c;hash*=1099511628211ull;}

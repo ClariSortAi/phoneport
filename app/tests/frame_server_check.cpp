@@ -81,8 +81,12 @@ int main() {
         old = server.Stamp();
         server.SetActive(false); Expected(false);
         Require(ReadFrame().find("\"mirror_active\":false")!=std::string::npos,"disconnect diagnostic clears image");
+        // A late pause while inactive must not persist into the next active mirror.
+        server.SetPaused(true);
         server.SetActive(true); server.Publish(frame, old); Expected(false);
         server.Publish(frame, server.Stamp()); Expected(true);
+        // Multiple rapid sequential reads reuse the single pipe instance cleanly.
+        for (int i = 0; i < 5; ++i) Expected(true);
         old = server.Stamp();
         server.SetGeometry(9, 8); server.Publish(frame, old); Expected(false);
         server.Publish(frame, server.Stamp()); Expected(true);

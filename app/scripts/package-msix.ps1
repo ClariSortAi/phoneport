@@ -19,7 +19,7 @@ param(
     [string] $IosctlPath,
     [string] $IdentityName = 'GraniteAi.PhonePort.Dev',
     [string] $Publisher = 'CN=PhonePort Dev',
-    [string] $PublisherDisplayName = 'GraniteAi, LLC',
+    [string] $PublisherDisplayName = 'GraniteAi',
     [string] $DisplayName = 'PhonePort',
     [string] $Version,
     [string] $SourceUrl,
@@ -41,6 +41,11 @@ if ($Unregister) {
     return
 }
 
+$fake = $IdentityName -eq 'GraniteAi.PhonePort.Dev' -or $Publisher -eq 'CN=PhonePort Dev'
+if ($Register -and -not $fake) {
+    throw "Refusing to -Register with real Store identity '$IdentityName'. Register only the dev identity (default)."
+}
+
 if (-not $ExePath) { $ExePath = Join-Path $root 'build\Release\bin\PhonePort.exe' }
 $ExePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ExePath)
 if (-not (Test-Path -LiteralPath $ExePath)) { throw "Receiver not found: $ExePath. Build it first or pass -ExePath." }
@@ -57,7 +62,7 @@ if (-not $Version) {
     $Version = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
 }
 Test-PackageVersion $Version -AllowZeroMajor:$AllowZeroMajor
-if (-not $SourceUrl) { $SourceUrl = "https://github.com/ClariSortAi/phoneport/releases/tag/v$productVersion" }
+if (-not $SourceUrl) { $SourceUrl = "https://github.com/ClariSortAi/phoneport/tree/v$productVersion" }
 
 if (-not $OutDir) { throw 'Pass -OutDir <new folder>; output is never overwritten.' }
 $OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)

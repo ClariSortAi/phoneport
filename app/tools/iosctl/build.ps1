@@ -12,6 +12,6 @@ $versionSource = Join-Path $OutDir 'iosctl-version.cs'
 @("[assembly:System.Reflection.AssemblyVersion(`"$version.0`")]", "[assembly:System.Reflection.AssemblyFileVersion(`"$version.0`")]", "[assembly:System.Reflection.AssemblyInformationalVersion(`"$version$suffix`")]") |
     Set-Content -LiteralPath $versionSource -Encoding utf8
 $sources = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.cs' | Select-Object -ExpandProperty FullName)
-& $compiler /nologo /optimize /platform:x64 /warnaserror /target:exe "/out:$output" "/win32manifest:$PSScriptRoot\iosctl.manifest" /r:System.Drawing.dll /r:System.Web.Extensions.dll $sources $versionSource
+& $compiler /nologo /optimize /platform:x64 /codepage:65001 /warnaserror /target:exe "/out:$output" "/win32manifest:$PSScriptRoot\iosctl.manifest" /r:System.Drawing.dll /r:System.Web.Extensions.dll $sources $versionSource
 if ($LASTEXITCODE -ne 0) { throw 'iosctl build failed.' }
 Write-Host "Built $output"

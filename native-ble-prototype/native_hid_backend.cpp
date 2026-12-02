@@ -16,6 +16,7 @@
 #include <cmath>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <iomanip>
 #include <deque>
@@ -36,6 +37,14 @@ using Bytes = std::vector<uint8_t>;
 
 namespace {
 guid Uuid(uint16_t id) { return {id, 0, 0x1000, {0x80, 0, 0, 0x80, 0x5f, 0x9b, 0x34, 0xfb}}; }
+template <typename Op>
+auto Await(Op const& op, std::chrono::milliseconds timeout, const char* what) {
+    if (op.wait_for(timeout) == Windows::Foundation::AsyncStatus::Started) {
+        try { op.Cancel(); } catch (...) {}
+        throw std::runtime_error(std::string(what) + " timed out");
+    }
+    return op.GetResults();
+}
 IBuffer MakeBuffer(const Bytes& bytes) {
     DataWriter writer;
     writer.WriteBytes(bytes);
@@ -66,9 +75,12 @@ std::string Fingerprint(const hstring& id) {
     return out.str();
 }
 // Keys a single press may carry: letters and digits (with a modifier they are shortcuts),
-// Enter, Escape, Backspace, Tab, Space, Page Up, forward Delete, Page Down and the arrows.
+// Enter, Escape, Backspace, Tab, Space, common shortcut punctuation, Page Up, forward Delete,
+// Page Down and the arrows.
 bool PressableUsage(uint8_t usage) {
     return (usage >= keys::kA && usage <= keys::k0) || (usage >= keys::kEnter && usage <= keys::kSpace) ||
+           usage == keys::kMinus || usage == keys::kEqual || usage == keys::kLeftBracket || usage == keys::kRightBracket ||
+           usage == keys::kComma || usage == keys::kPeriod ||
            usage == keys::kPageUp || usage == keys::kDelete || usage == keys::kPageDown ||
            (usage >= keys::kRight && usage <= keys::kUp);
 }
@@ -82,6 +94,7 @@ struct NativeHidBackend::Impl : std::enable_shared_from_this<Impl> {
     std::map<std::string, Bytes> values{{"keyboard",Bytes(8)}, {"mouse",Bytes(5)}, {"absolute",Bytes(5)}, {"leds",Bytes(1)}, {"protocol",{1}}, {"battery",{0}}};
     std::vector<std::function<void()>> unregister;
     mutable std::mutex stateMutex;
+    std::condition_variable cancelCv;
     std::mutex sendMutex;
     std::mutex advertisementMutex;
     hstring bound, lastBound;
@@ -96,6 +109,7 @@ struct NativeHidBackend::Impl : std::enable_shared_from_this<Impl> {
     std::map<hstring, BluetoothLEDevice> peerDevices;
     bool persistentPublication = false;
     bool haveAbsolutePosition = false;
+    bool deadKeyPending = false;
     // iOS glides the AssistiveTouch pointer to each new absolute position instead of
     // jumping. A button change sent before it arrives turns a tap into a drag or cuts a
     // drag short, so Send holds button changes until a recent jump has had time to land.
@@ -103,9 +117,15 @@ struct NativeHidBackend::Impl : std::enable_shared_from_this<Impl> {
     static constexpr uint64_t kSettleCapMs = 800;
     int lastAbsX = -1, lastAbsY = -1, lastAbsButtons = -1;
     uint64_t settleUntil = 0;
-    std::function<void(const std::string&)> trace; // set before input starts; called on the sending thread
+    std::function<void(const std::string&)> trace; // guarded by stateMutex; invoked unlocked
     std::function<bool()> inputGuard;
     std::atomic<bool> cancel{true};
+
+    void Trace(const std::string& line) const {
+        std::function<void(const std::string&)> cb;
+        { std::lock_guard<std::mutex> lock(stateMutex); cb = trace; }
+        if (cb) cb(line);
+    }
 
     void Diagnostic(const std::string& stage, uint32_t code) {
         std::lock_guard<std::mutex> lock(stateMutex);
@@ -158,32 +178,36 @@ struct NativeHidBackend::Impl : std::enable_shared_from_this<Impl> {
             auto found = chars.find(name);
             if (found != chars.end()) for (auto client : found->second.SubscribedClients()) present.insert(client.Session().DeviceId().Id());
         }
-        std::lock_guard<std::mutex> lock(stateMutex);
-        ++subscriptionCallbacks; discovery.Extend(GetTickCount64(),30000);
-        peerStates.Retain(present);
-        // A different phone subscribing must not cancel the selected phone.
-        // Loss of that selected keyboard/mouse pair still invalidates input.
-        if (bound.empty() || clients.find(bound) == clients.end()) {
-            cancel=true;enabled=false;bound=hstring{};
-            values["keyboard"] = Bytes(8); values["mouse"] = Bytes(5);
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            ++subscriptionCallbacks; discovery.Extend(GetTickCount64(),30000);
+            peerStates.Retain(present);
+            // A different phone subscribing must not cancel the selected phone.
+            // Loss of that selected keyboard/mouse pair still invalidates input.
+            if (bound.empty() || clients.find(bound) == clients.end()) {
+                cancel=true;enabled=false;bound=hstring{};
+                values["keyboard"] = Bytes(8); values["mouse"] = Bytes(5);
+                values["absolute"] = AbsoluteButtons(values["absolute"], haveAbsolutePosition, 0);
+            }
         }
+        cancelCv.notify_all();
     }
 
     void Read(const std::string& name, GattReadRequestedEventArgs const& args) {
         auto deferral = args.GetDeferral();
         try {
             { std::lock_guard<std::mutex> lock(stateMutex); ++readCallbacks; ++readsByCharacteristic[name]; discovery.Extend(GetTickCount64(),30000); }
-            auto request = args.GetRequestAsync().get();
+            auto request = Await(args.GetRequestAsync(), std::chrono::milliseconds(3000), "GetRequestAsync(read)");
             if (request) {
                 Bytes value;
                 bool permitted;
                 const auto peer = args.Session().DeviceId().Id();
                 {
                     // Every paired phone may finish its HID setup, so a second phone is ready to be
-                    // selected while the first is in use. Only the selected phone sees report values.
+                    // selected while the first is in use. Only the selected phone sees live report values.
                     std::lock_guard<std::mutex> lock(stateMutex);
                     permitted = !closed;
-                    const bool selected = bound.empty() || bound == peer;
+                    const bool selected = !bound.empty() && bound == peer;
                     if (name == "protocol") value = {peerStates.Protocol(peer)};
                     else if (!selected && (name == "keyboard" || name == "mouse" || name == "absolute")) value = Bytes(values.at(name).size());
                     else value = values.at(name);
@@ -204,8 +228,8 @@ struct NativeHidBackend::Impl : std::enable_shared_from_this<Impl> {
                     request.RespondWithValue(MakeBuffer(Bytes(value.begin() + start, value.begin() + end)));
                 }
             }
-        } catch (hresult_error const& error) { cancel = true; Diagnostic("read_"+name,static_cast<uint32_t>(error.code())); }
-        catch (...) { cancel = true; Diagnostic("read_"+name,0x80004005); }
+        } catch (hresult_error const& error) { cancel = true; cancelCv.notify_all(); Diagnostic("read_"+name,static_cast<uint32_t>(error.code())); }
+        catch (...) { cancel = true; cancelCv.notify_all(); Diagnostic("read_"+name,0x80004005); }
         deferral.Complete();
     }
 
@@ -213,7 +237,7 @@ struct NativeHidBackend::Impl : std::enable_shared_from_this<Impl> {
         auto deferral = args.GetDeferral();
         try {
             { std::lock_guard<std::mutex> lock(stateMutex); ++writeCallbacks; discovery.Extend(GetTickCount64(),30000); }
-            auto request = args.GetRequestAsync().get();
+            auto request = Await(args.GetRequestAsync(), std::chrono::milliseconds(3000), "GetRequestAsync(write)");
             if (request) {
                 const auto reader = DataReader::FromBuffer(request.Value());
                 bool valid = request.Offset() == 0 && reader.UnconsumedBufferLength() == 1;
@@ -221,26 +245,39 @@ struct NativeHidBackend::Impl : std::enable_shared_from_this<Impl> {
                 if (name != "leds") valid = valid && value <= 1;
                 const auto peer = args.Session().DeviceId().Id();
                 // Logged so a phone's sleep and wake can be read beside the mirror's pause and resume.
-                if (valid && name == "control" && trace) trace("phone " + Fingerprint(peer) + (value == 0 ? " suspended" : " resumed"));
+                if (valid && name == "control") Trace("phone " + Fingerprint(peer) + (value == 0 ? " suspended" : " resumed"));
                 if (valid) {
                     // A phone suspends when it locks. That is its own state: it stops the
                     // input in progress only when it is the selected phone.
-                    std::lock_guard<std::mutex> lock(stateMutex);
-                    if (name == "leds") values[name] = {value};
-                    else if (name == "control" ? peerStates.Suspend(peer, value == 0, bound)
-                                               : peerStates.SetProtocol(peer, value, bound)) {
-                        cancel = true; enabled = false;
-                        values["keyboard"] = Bytes(8); values["mouse"] = Bytes(5);
+                    bool canceled = false;
+                    {
+                        std::lock_guard<std::mutex> lock(stateMutex);
+                        if (name == "leds") values[name] = {value};
+                        else if (name == "control" ? peerStates.Suspend(peer, value == 0, bound)
+                                                   : peerStates.SetProtocol(peer, value, bound)) {
+                            cancel = true; enabled = false; canceled = true;
+                            values["keyboard"] = Bytes(8); values["mouse"] = Bytes(5);
+                            values["absolute"] = AbsoluteButtons(values["absolute"], haveAbsolutePosition, 0);
+                        }
                     }
+                    if (canceled) cancelCv.notify_all();
                 }
                 if (request.Option() == GattWriteOption::WriteWithResponse) {
                     if (valid) request.Respond(); else request.RespondWithProtocolError(0x13);
                 }
             }
-        } catch (hresult_error const& error) { cancel = true; Diagnostic("write_"+name,static_cast<uint32_t>(error.code())); }
-        catch (...) { cancel = true; Diagnostic("write_"+name,0x80004005); }
+        } catch (hresult_error const& error) { cancel = true; cancelCv.notify_all(); Diagnostic("write_"+name,static_cast<uint32_t>(error.code())); }
+        catch (...) { cancel = true; cancelCv.notify_all(); Diagnostic("write_"+name,0x80004005); }
         deferral.Complete();
     }
+
+    struct PendingHandler {
+        std::string name;
+        GattLocalCharacteristic characteristic{nullptr};
+        GattCharacteristicProperties properties{};
+        bool fixed = false;
+    };
+    std::vector<PendingHandler> pendingHandlers;
 
     void Characteristic(const std::string& name, uint16_t id, GattCharacteristicProperties properties,
                         const Bytes* fixed = nullptr, Bytes reference = {}) {
@@ -249,36 +286,62 @@ struct NativeHidBackend::Impl : std::enable_shared_from_this<Impl> {
         parameters.ReadProtectionLevel(GattProtectionLevel::EncryptionRequired);
         parameters.WriteProtectionLevel(GattProtectionLevel::EncryptionRequired);
         if (fixed && !diagnosticReads) parameters.StaticValue(MakeBuffer(*fixed));
-        if (fixed && diagnosticReads) values[name] = *fixed;
+        if (fixed && diagnosticReads) {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            values[name] = *fixed;
+        }
         auto service = name == "battery" ? batteryProvider.Service() : provider.Service();
-        auto result = service.CreateCharacteristicAsync(Uuid(id), parameters).get();
+        auto result = Await(service.CreateCharacteristicAsync(Uuid(id), parameters), std::chrono::milliseconds(4000), "CreateCharacteristicAsync");
         if (result.Error() != BluetoothError::Success) throw std::runtime_error("Characteristic creation failed: " + name);
         auto characteristic = result.Characteristic();
         chars.emplace(name, characteristic);
-        auto self = shared_from_this();
-        if ((!fixed || diagnosticReads) && (properties & GattCharacteristicProperties::Read) != GattCharacteristicProperties::None) {
-            auto token = characteristic.ReadRequested([self,name](auto const&, auto const& args) { self->Read(name,args); });
-            unregister.push_back([characteristic,token] { characteristic.ReadRequested(token); });
-        }
-        if ((properties & (GattCharacteristicProperties::Write | GattCharacteristicProperties::WriteWithoutResponse)) != GattCharacteristicProperties::None) {
-            auto token = characteristic.WriteRequested([self,name](auto const&, auto const& args) { self->Write(name,args); });
-            unregister.push_back([characteristic,token] { characteristic.WriteRequested(token); });
-        }
-        if ((properties & GattCharacteristicProperties::Notify) != GattCharacteristicProperties::None) {
-            auto token = characteristic.SubscribedClientsChanged([self](auto const&, auto const&) {
-                try { self->SubscriptionChanged(); }
-                catch (hresult_error const& error) { self->cancel = true; self->Diagnostic("subscriptions",static_cast<uint32_t>(error.code())); }
-                catch (...) { self->cancel = true; self->Diagnostic("subscriptions",0x80004005); }
-            });
-            unregister.push_back([characteristic,token] { characteristic.SubscribedClientsChanged(token); });
-        }
+        pendingHandlers.push_back({name, characteristic, properties, fixed != nullptr});
         if (!reference.empty()) {
             GattLocalDescriptorParameters descriptor;
             descriptor.ReadProtectionLevel(GattProtectionLevel::EncryptionRequired);
             descriptor.StaticValue(MakeBuffer(reference));
-            auto descriptorResult = characteristic.CreateDescriptorAsync(Uuid(0x2908), descriptor).get();
+            auto descriptorResult = Await(characteristic.CreateDescriptorAsync(Uuid(0x2908), descriptor), std::chrono::milliseconds(4000), "CreateDescriptorAsync");
             if (descriptorResult.Error() != BluetoothError::Success) throw std::runtime_error("Report Reference creation failed");
         }
+    }
+
+    // Registers all GATT event callbacks only after `chars` and `values` are completely
+    // populated, eliminating concurrent std::map modification from WinRT callback threads.
+    void RegisterHandlers() {
+        auto self = shared_from_this();
+        for (const auto& entry : pendingHandlers) {
+            auto characteristic = entry.characteristic;
+            const std::string& name = entry.name;
+            const auto properties = entry.properties;
+            if ((!entry.fixed || diagnosticReads) && (properties & GattCharacteristicProperties::Read) != GattCharacteristicProperties::None) {
+                auto token = characteristic.ReadRequested([self,name](auto const&, auto const& args) { self->Read(name,args); });
+                unregister.push_back([characteristic,token] { characteristic.ReadRequested(token); });
+            }
+            if ((properties & (GattCharacteristicProperties::Write | GattCharacteristicProperties::WriteWithoutResponse)) != GattCharacteristicProperties::None) {
+                auto token = characteristic.WriteRequested([self,name](auto const&, auto const& args) { self->Write(name,args); });
+                unregister.push_back([characteristic,token] { characteristic.WriteRequested(token); });
+            }
+            if ((properties & GattCharacteristicProperties::Notify) != GattCharacteristicProperties::None) {
+                auto token = characteristic.SubscribedClientsChanged([self](auto const&, auto const&) {
+                    try { self->SubscriptionChanged(); }
+                    catch (hresult_error const& error) { self->cancel = true; self->cancelCv.notify_all(); self->Diagnostic("subscriptions",static_cast<uint32_t>(error.code())); }
+                    catch (...) { self->cancel = true; self->cancelCv.notify_all(); self->Diagnostic("subscriptions",0x80004005); }
+                });
+                unregister.push_back([characteristic,token] { characteristic.SubscribedClientsChanged(token); });
+            }
+        }
+        pendingHandlers.clear();
+    }
+
+    void CheckSendGuardsLocked() {
+        if (cancel || (inputGuard && !inputGuard()))
+            throw std::runtime_error("Input was canceled before it was sent. Click the phone picture to try again.");
+        if (GetTickCount64() > actionDeadline)
+            throw std::runtime_error("Input took too long to send and was dropped. Click the phone picture to try again.");
+        if (peerStates.Suspended(bound))
+            throw std::runtime_error("The selected iPhone is asleep. Wake it, or choose the phone that is on screen.");
+        if (peerStates.Protocol(bound) != 1)
+            throw std::runtime_error("The selected iPhone asked for boot-mode input, which is not supported.");
     }
 
     void Send(const std::string& name, const Bytes& value, bool release = false) {
@@ -287,16 +350,7 @@ struct NativeHidBackend::Impl : std::enable_shared_from_this<Impl> {
         {
             std::lock_guard<std::mutex> lock(stateMutex);
             // These reach the status line, so each says what stopped the input.
-            if (!release) {
-                if (cancel || (inputGuard && !inputGuard()))
-                    throw std::runtime_error("Input was canceled before it was sent. Click the phone picture to try again.");
-                if (GetTickCount64() > actionDeadline)
-                    throw std::runtime_error("Input took too long to send and was dropped. Click the phone picture to try again.");
-                if (peerStates.Suspended(bound))
-                    throw std::runtime_error("The selected iPhone is asleep. Wake it, or choose the phone that is on screen.");
-                if (peerStates.Protocol(bound) != 1)
-                    throw std::runtime_error("The selected iPhone asked for boot-mode input, which is not supported.");
-            }
+            if (!release) CheckSendGuardsLocked();
             target = release && bound.empty() ? lastBound : bound;
         }
         GattSubscribedClient client{nullptr};
@@ -321,18 +375,31 @@ struct NativeHidBackend::Impl : std::enable_shared_from_this<Impl> {
             const int x = value[1] | value[2] << 8, y = value[3] | value[4] << 8;
             const auto now = GetTickCount64();
             const bool buttonChange = lastAbsButtons >= 0 && value[0] != lastAbsButtons;
-            const uint64_t waited = buttonChange && now < settleUntil ? settleUntil - now : 0;
-            if (waited) std::this_thread::sleep_for(std::chrono::milliseconds(waited));
-            if (lastAbsX >= 0) {
+            const uint64_t waited = (!release && buttonChange && now < settleUntil) ? settleUntil - now : 0;
+            if (waited) {
+                // Interruptible wait so focus loss/cancel/suspend wakes immediately and
+                // re-validates every guard before sending a button transition.
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(waited);
+                std::unique_lock<std::mutex> lock(stateMutex);
+                while (std::chrono::steady_clock::now() < until) {
+                    if (cancel || (inputGuard && !inputGuard()) || GetTickCount64() > actionDeadline ||
+                        peerStates.Suspended(bound) || peerStates.Protocol(bound) != 1) break;
+                    cancelCv.wait_until(lock, std::min(until, std::chrono::steady_clock::now() + std::chrono::milliseconds(20)));
+                }
+                CheckSendGuardsLocked();
+            }
+            if (!release && value[0] == 0 && lastAbsX >= 0) {
+                // Only hover jumps need a settle guard before a subsequent press; held drag
+                // moves keep continuous motion so swipe inertia is not killed before release.
                 const double jump = std::hypot(double(x - lastAbsX), double(y - lastAbsY));
                 if (jump > 1000) settleUntil = std::max(settleUntil,
                     GetTickCount64() + std::min<uint64_t>(kSettleCapMs, uint64_t(jump * kSettleMsPerUnit)));
             }
             // Trace presses, drags and releases (not hover) so a gesture can be read from the log.
-            if (trace && (value[0] || buttonChange)) {
+            if (value[0] || buttonChange) {
                 std::ostringstream line;
                 line << "abs x=" << x << " y=" << y << " buttons=" << int(value[0]) << " settle_wait_ms=" << waited;
-                trace(line.str());
+                Trace(line.str());
             }
             lastAbsX = x; lastAbsY = y; lastAbsButtons = value[0];
         }
@@ -351,11 +418,11 @@ struct NativeHidBackend::Impl : std::enable_shared_from_this<Impl> {
         std::this_thread::sleep_for(std::chrono::milliseconds(12));
     }
 
-    void BeginAction() {
+    void BeginAction(uint64_t durationMs = 2000) {
         std::lock_guard<std::mutex> lock(stateMutex);
         if (!enabled || closed || (inputGuard && !inputGuard()) || discovery.Failed(GetTickCount64()) || GetTickCount64() > enableDeadline)
             throw std::runtime_error("Enable one action while watching the bound phone");
-        enabled = false; actionDeadline = GetTickCount64() + 2000; cancel = false;
+        enabled = false; actionDeadline = GetTickCount64() + durationMs; cancel = false;
     }
 
     void StopAdvertising() {
@@ -394,11 +461,12 @@ NativeHidBackend::~NativeHidBackend() { try { Shutdown(); } catch (...) {} }
 void NativeHidBackend::Initialize(bool diagnosticReads) {
     auto& s = *impl_;
     s.diagnosticReads = diagnosticReads;
-    auto adapter = BluetoothAdapter::GetDefaultAsync().get();
+    auto adapter = Await(BluetoothAdapter::GetDefaultAsync(), std::chrono::milliseconds(4000), "Bluetooth adapter lookup");
     // These two reach the user as the status line, so they say what to do next.
     if (!adapter) throw std::runtime_error("No Bluetooth adapter found. Turn Bluetooth on in Windows, then click Pair Bluetooth.");
-    if (!adapter.IsPeripheralRoleSupported()) throw std::runtime_error("This PC's Bluetooth adapter cannot act as a keyboard and mouse (no BLE peripheral role). Mirroring still works.");
-    auto result = GattServiceProvider::CreateAsync(Uuid(0x1812)).get();
+    if (!adapter.IsLowEnergySupported() || !adapter.IsPeripheralRoleSupported())
+        throw std::runtime_error("This PC's Bluetooth adapter cannot act as a keyboard and mouse (no BLE peripheral role). Mirroring still works.");
+    auto result = Await(GattServiceProvider::CreateAsync(Uuid(0x1812)), std::chrono::milliseconds(4000), "HID service creation");
     if (result.Error() != BluetoothError::Success) throw std::runtime_error("HID service creation failed");
     s.provider = result.ServiceProvider();
     const auto read = GattCharacteristicProperties::Read, write = GattCharacteristicProperties::WriteWithoutResponse;
@@ -411,10 +479,11 @@ void NativeHidBackend::Initialize(bool diagnosticReads) {
     s.Characteristic("leds",0x2A4D,read|write|GattCharacteristicProperties::Write,nullptr,{1,2});
     s.Characteristic("mouse",0x2A4D,read|GattCharacteristicProperties::Notify,nullptr,{2,1});
     s.Characteristic("absolute",0x2A4D,read|GattCharacteristicProperties::Notify,nullptr,{3,1});
-    auto batteryResult = GattServiceProvider::CreateAsync(Uuid(0x180f)).get();
+    auto batteryResult = Await(GattServiceProvider::CreateAsync(Uuid(0x180f)), std::chrono::milliseconds(4000), "Battery service creation");
     if (batteryResult.Error() != BluetoothError::Success) throw std::runtime_error("Battery service creation failed");
     s.batteryProvider = batteryResult.ServiceProvider();
     s.Characteristic("battery",0x2A19,read);
+    s.RegisterHandlers();
 }
 void NativeHidBackend::Advertise(unsigned seconds) {
     if (seconds < 1 || seconds > 120) throw std::invalid_argument("Discovery must be 1..120 seconds");
@@ -422,16 +491,25 @@ void NativeHidBackend::Advertise(unsigned seconds) {
     {
         std::lock_guard<std::mutex> lock(impl_->stateMutex);
         if (impl_->discovery.active || impl_->discovery.stopping) throw std::runtime_error("Discovery already active");
-        impl_->discovery.Start(GetTickCount64(),seconds); impl_->stopCallReturned = false;
     }
     GattServiceProviderAdvertisingParameters batteryParameters;
     batteryParameters.IsConnectable(true); batteryParameters.IsDiscoverable(true);
     impl_->batteryProvider.StartAdvertising(batteryParameters);
-    { std::lock_guard<std::mutex> lock(impl_->stateMutex); impl_->batteryPublicationPending = true; }
-    GattServiceProviderAdvertisingParameters parameters;
-    parameters.IsConnectable(true); parameters.IsDiscoverable(true);
-    impl_->provider.StartAdvertising(parameters);
-    { std::lock_guard<std::mutex> lock(impl_->stateMutex); impl_->hidPublicationPending = true; }
+    try {
+        GattServiceProviderAdvertisingParameters parameters;
+        parameters.IsConnectable(true); parameters.IsDiscoverable(true);
+        impl_->provider.StartAdvertising(parameters);
+    } catch (...) {
+        try { impl_->batteryProvider.StopAdvertising(); } catch (...) {}
+        throw;
+    }
+    {
+        std::lock_guard<std::mutex> lock(impl_->stateMutex);
+        impl_->batteryPublicationPending = true;
+        impl_->hidPublicationPending = true;
+        impl_->discovery.Start(GetTickCount64(), seconds);
+        impl_->stopCallReturned = false;
+    }
 }
 void NativeHidBackend::OpenDiscovery(unsigned seconds) {
     if (seconds < 1 || seconds > 120) throw std::invalid_argument("Discovery must be 1..120 seconds");
@@ -446,7 +524,7 @@ void NativeHidBackend::OpenDiscovery(unsigned seconds) {
     Advertise(seconds);
 }
 void NativeHidBackend::SetTrace(std::function<void(const std::string&)> trace) {
-    std::lock_guard<std::mutex> serialized(impl_->sendMutex);
+    std::lock_guard<std::mutex> lock(impl_->stateMutex);
     impl_->trace = std::move(trace);
 }
 void NativeHidBackend::ExtendDiscovery(unsigned seconds) {
@@ -457,13 +535,16 @@ void NativeHidBackend::Poll() {
     bool expired;
     // Withdrawing the service destroys subscriptions, so keep it while any phone is
     // subscribed and waiting to be selected; the phone's departure then ends discovery.
+    // Once stopping has already started, finish stopping so a mid-stop subscription
+    // cannot stall StopAdvertising() until PublicationStopFailed().
     const bool subscribed = impl_->SubscriptionCount("keyboard") + impl_->SubscriptionCount("mouse") +
         impl_->SubscriptionCount("absolute") > 0;
     {
         std::lock_guard<std::mutex> lock(impl_->stateMutex);
-        expired = impl_->discovery.ShouldAttempt(GetTickCount64()) && !subscribed &&
-            !(impl_->persistentPublication && !impl_->bound.empty());
-        if (impl_->enabled && GetTickCount64() > impl_->enableDeadline) impl_->enabled = false;
+        const auto now = GetTickCount64();
+        expired = impl_->discovery.ShouldAttempt(now) &&
+            (impl_->discovery.stopping || (!subscribed && !(impl_->persistentPublication && !impl_->bound.empty())));
+        if (impl_->enabled && now > impl_->enableDeadline) impl_->enabled = false;
     }
     if (expired) impl_->StopAdvertising();
 }
@@ -481,15 +562,27 @@ void NativeHidBackend::SetActionGuard(std::function<bool()> guard) {
 }
 void NativeHidBackend::CancelInput() {
     impl_->cancel = true;
-    std::lock_guard<std::mutex> lock(impl_->stateMutex);
-    impl_->enabled = false;
+    {
+        std::lock_guard<std::mutex> lock(impl_->stateMutex);
+        impl_->enabled = false;
+    }
+    impl_->cancelCv.notify_all();
 }
 NativeHidView NativeHidBackend::Inspect() {
     NativeHidView view;
-    for (const auto& entry : impl_->Clients()) {
+    const auto clients = impl_->Clients();
+    for (auto it = impl_->peerDevices.begin(); it != impl_->peerDevices.end(); ) {
+        if (clients.find(it->first) == clients.end()) {
+            try { it->second.Close(); } catch (...) {}
+            it = impl_->peerDevices.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (const auto& entry : clients) {
         auto found = impl_->peerDevices.find(entry.first);
         if (found == impl_->peerDevices.end()) {
-            auto device = BluetoothLEDevice::FromIdAsync(entry.first).get();
+            auto device = Await(BluetoothLEDevice::FromIdAsync(entry.first), std::chrono::milliseconds(3000), "Bluetooth peer lookup");
             if (!device) continue;
             found = impl_->peerDevices.emplace(entry.first,device).first;
         }
@@ -563,7 +656,7 @@ void NativeHidBackend::Bind(const std::string& fingerprint) {
     const auto selected = UniqueSubscriber(clients, [&](const auto& peer) { return Fingerprint(peer.first) == fingerprint; });
     if (fingerprint.empty() || selected == clients.end())
         throw std::runtime_error("Select one unambiguous keyboard/mouse subscriber by fingerprint");
-    auto device = BluetoothLEDevice::FromIdAsync(selected->first).get();
+    auto device = Await(BluetoothLEDevice::FromIdAsync(selected->first), std::chrono::milliseconds(3000), "Bluetooth peer lookup");
     if (!device) throw std::runtime_error("Cannot inspect subscribed peer");
     const bool paired = device.DeviceInformation().Pairing().IsPaired();
     device.Close();
@@ -652,12 +745,18 @@ void NativeHidBackend::Pointer(int x, int y, bool down, bool transition) {
     try {
         if(x<0 || x>32767 || y<0 || y>32767) throw std::invalid_argument("Pointer coordinates are 0..32767");
         Bytes position{0,static_cast<uint8_t>(x),static_cast<uint8_t>(x>>8),static_cast<uint8_t>(y),static_cast<uint8_t>(y>>8)};
-        if(down && !transition && impl_->lastAbsX >= 0) {
+        int fromX = -1, fromY = -1;
+        if (down && !transition) {
+            std::lock_guard<std::mutex> serialized(impl_->sendMutex);
+            fromX = impl_->lastAbsX;
+            fromY = impl_->lastAbsY;
+        }
+        if (down && !transition && fromX >= 0) {
             // A held move is a drag. One large jump with the button down is not a reliable
             // drag on iOS (it can land as a tap where the press began), so send the path in
             // steps of about 1,000 units, as a hand moving the mouse would.
-            const int fromX = impl_->lastAbsX, fromY = impl_->lastAbsY;
-            const int steps = std::min(12, int(std::hypot(double(x - fromX), double(y - fromY)) / 1000));
+            const double dist = std::hypot(double(x - fromX), double(y - fromY));
+            const int steps = std::min(12, int(std::ceil(dist / 1000.0)));
             for (int i = 1; i < steps; ++i) {
                 const int sx = fromX + (x - fromX) * i / steps, sy = fromY + (y - fromY) * i / steps;
                 impl_->Send("absolute",Bytes{1,static_cast<uint8_t>(sx),static_cast<uint8_t>(sx>>8),static_cast<uint8_t>(sy),static_cast<uint8_t>(sy>>8)});
@@ -672,7 +771,7 @@ void NativeHidBackend::Pointer(int x, int y, bool down, bool transition) {
     } catch (...) { Stop(); throw; }
 }
 void NativeHidBackend::Swipe(int x, int y, int endX, int endY) {
-    impl_->BeginAction();
+    impl_->BeginAction(3000);
     try {
         if(x<0 || x>32767 || y<0 || y>32767 || endX<0 || endX>32767 || endY<0 || endY>32767)
             throw std::invalid_argument("Swipe coordinates are 0..32767");
@@ -710,54 +809,80 @@ void NativeHidBackend::HomeButton(int x,int y) {
     } catch (...) { Stop(); throw; }
     Stop();
 }
-void NativeHidBackend::PressKey(unsigned char usage, unsigned char modifiers) {
+void NativeHidBackend::PressKey(unsigned char usage, unsigned char modifiers, bool releaseAll) {
     impl_->BeginAction();
     try {
         if (!PressableUsage(usage)) throw std::invalid_argument("Unsupported focused-window key");
         if (modifiers & ~keys::kModifierMask) throw std::invalid_argument("Unsupported key modifier");
         for (const auto& report : keys::ShortcutReports({modifiers,usage})) impl_->Send("keyboard",report);
     } catch (...) { Stop(); throw; }
-    Stop();
+    if (releaseAll) Stop();
 }
 void NativeHidBackend::Type(const std::string& text,bool releaseAll) {
     impl_->BeginAction();
     try {
         // Check every character before the first report, so text is never cut short by one
         // that cannot be typed.
-        std::vector<keys::Stroke> strokes;
-        for (char32_t c : keys::DecodeUtf8(text))
-            if (!keys::CharStrokes(c,strokes)) throw std::invalid_argument(keys::RefusalMessage(c));
-        if (strokes.empty() || strokes.size() > 80) throw std::invalid_argument("Type accepts 1..80 keystrokes");
-        for (const auto& report : keys::TypingReports(strokes)) impl_->Send("keyboard",report);
+        std::vector<std::vector<keys::Stroke>> perChar;
+        size_t totalStrokes = 0;
+        for (char32_t c : keys::DecodeUtf8(text)) {
+            std::vector<keys::Stroke> cs;
+            if (!keys::CharStrokes(c, cs)) throw std::invalid_argument(keys::RefusalMessage(c));
+            totalStrokes += cs.size();
+            perChar.push_back(std::move(cs));
+        }
+        if (totalStrokes == 0 || totalStrokes > 80) throw std::invalid_argument("Type accepts 1..80 keystrokes");
+        for (const auto& cs : perChar) {
+            if (cs.size() == 2) {
+                for (const auto& report : keys::TypingReports({cs[0]})) impl_->Send("keyboard", report);
+                { std::lock_guard<std::mutex> lock(impl_->stateMutex); impl_->deadKeyPending = true; }
+                for (const auto& report : keys::TypingReports({cs[1]})) impl_->Send("keyboard", report);
+                { std::lock_guard<std::mutex> lock(impl_->stateMutex); impl_->deadKeyPending = false; }
+            } else {
+                for (const auto& report : keys::TypingReports(cs)) impl_->Send("keyboard", report);
+            }
+        }
     } catch (...) { Stop(); throw; }
     if(releaseAll)Stop(); // every keystroke already sent its keyboard-up report
 }
 void NativeHidBackend::Stop() {
     auto& s = *impl_;
     s.cancel = true;
+    s.cancelCv.notify_all();
     Bytes absoluteRelease;
+    bool clearDeadKey = false;
     {
         std::lock_guard<std::mutex> lock(s.stateMutex);
         s.enabled = false; s.values["keyboard"] = Bytes(8); s.values["mouse"] = Bytes(5);
+        clearDeadKey = s.deadKeyPending;
+        s.deadKeyPending = false;
         // A failed up notification still needs a release. Retain known XY rather
         // than assuming the last submitted report reached the phone.
         if(s.haveAbsolutePosition)absoluteRelease=AbsoluteButtons(s.values["absolute"],true,0);
     }
     if (!s.provider) return;
-    if(!absoluteRelease.empty())try{s.Send("absolute",absoluteRelease,true);}
-    catch(...){s.Diagnostic("release_absolute",0x80004005);}
+    // Release keyboard first (before absolute/mouse) so held modifiers or dead-key accents clear promptly.
     for (auto& pair : {std::make_pair("keyboard",8),std::make_pair("mouse",5)}) {
         std::string result = "submitted";
         bool wasBound;
         { std::lock_guard<std::mutex> lock(s.stateMutex); wasBound = !s.lastBound.empty(); }
         if (!wasBound) result = "not_bound";
-        else try { s.Send(pair.first,Bytes(pair.second),true); }
-        catch (hresult_error const& error) {
+        else try {
+            s.Send(pair.first,Bytes(pair.second),true);
+            if (clearDeadKey && std::string(pair.first) == "keyboard") {
+                try {
+                    s.Send("keyboard", Bytes{0,0,keys::kEscape,0,0,0,0,0}, true);
+                    s.Send("keyboard", Bytes(8), true);
+                } catch (...) { s.Diagnostic("release_deadkey", 0x80004005); }
+            }
+        } catch (hresult_error const& error) {
             std::ostringstream text; text << "error_0x" << std::hex << static_cast<uint32_t>(error.code()); result = text.str();
             s.Diagnostic(std::string("release_")+pair.first,static_cast<uint32_t>(error.code()));
         } catch (...) { result = "not_confirmed"; s.Diagnostic(std::string("release_")+pair.first,0x80004005); }
         { std::lock_guard<std::mutex> lock(s.stateMutex); s.lastRelease[pair.first] = result; }
     }
+    if(!absoluteRelease.empty())try{s.Send("absolute",absoluteRelease,true);}
+    catch(...){s.Diagnostic("release_absolute",0x80004005);}
 }
 void NativeHidBackend::Shutdown() {
     {
@@ -766,8 +891,13 @@ void NativeHidBackend::Shutdown() {
         impl_->closed = true;
     }
     Stop(); impl_->StopAdvertising();
-    for (auto it = impl_->unregister.rbegin(); it != impl_->unregister.rend(); ++it) (*it)();
+    for (auto it = impl_->unregister.rbegin(); it != impl_->unregister.rend(); ++it) {
+        try { (*it)(); } catch (...) {}
+    }
     impl_->unregister.clear();
-    for (auto& peer : impl_->peerDevices) peer.second.Close();
+    for (auto& peer : impl_->peerDevices) {
+        try { peer.second.Close(); } catch (...) {}
+    }
     impl_->peerDevices.clear();
+    impl_->chars.clear();
 }

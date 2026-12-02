@@ -29,7 +29,7 @@ int main(){
     queue.Push({ControlKind::Key,0,0,40},200);check(!queue.Pop(2201)&&!queue.Armed());
     queue.Focus(true);
     for(int i=0;i<32;++i)check(queue.Push({ControlKind::Key,0,0,40},300));
-    check(!queue.Push({ControlKind::Click,1,1},301)&&!queue.Armed()&&queue.Size()==0);
+    check(!queue.Push({ControlKind::Click,1,1},301)&&!queue.Armed()&&queue.Size()==0&&queue.LastFailure()==ControlQueue::Failure::QueueFull);
     check(!MirrorPoint(10,500,1000,1000,498,1080)); // left bar
     check(!MirrorPoint(500,10,1000,1000,1080,498)); // top bar
     const auto exact=MirrorPoint(249,540,498,1080,498,1080);
@@ -51,18 +51,32 @@ int main(){
     while(queue.Size()>1){const auto part=queue.Pop(1200);check(part&&part->kind==ControlKind::Text);received+=part->text;}
     check(received.size()==80 && received.substr(0,26)=="abcdefghijklmnopqrstuvwxyz");
     check(queue.Pop(1200)->kind==ControlKind::Click);
+    // A key queued behind a long text job gets deadline room for the text ahead of it.
+    queue.Focus(true);
+    ControlAction longText{ControlKind::Text};longText.text=std::string(200,'a');
+    check(queue.Push(longText,1000));
+    check(queue.Push({ControlKind::Key,0,0,keys::kEnter},1005));
+    while(queue.Size()>1)check(queue.Pop(1000+200*kTextMsPerStroke-100).has_value());
+    const auto enterAfterText=queue.Pop(1000+200*kTextMsPerStroke);
+    check(enterAfterText && enterAfterText->kind==ControlKind::Key && enterAfterText->key==keys::kEnter);
+    // An expired hover Point is silently dropped without disarming the queue.
+    queue.Focus(true);
+    check(queue.Push({ControlKind::Point,10,20},1000));
+    check(queue.Push({ControlKind::Click,30,40},2500));
+    const auto afterStalePoint=queue.Pop(3200);
+    check(afterStalePoint && afterStalePoint->kind==ControlKind::Click && afterStalePoint->x==30 && queue.Armed());
     ControlAction paste{ControlKind::Text};paste.text=std::string(kTextLimit,'x');
     check(queue.Push(paste,2000));check(!queue.Push({ControlKind::Text,0,0,'y'},2001));
-    check(queue.LastFailure()==ControlQueue::Failure::Capacity && queue.Size()==0);
+    check(queue.LastFailure()==ControlQueue::Failure::TextLimit && queue.Size()==0);
     queue.Focus(true);queue.Push(paste,2000);const auto part=queue.Pop(2100);check(part&&part->text.size()==4&&part->strokes==4);
     queue.Focus(false);check(!queue.Valid(*part,2101) && queue.Size()==0);
-    // 4,096 keystrokes get 200 ms each, not a flat 30 s.
+    // 4,096 keystrokes get kTextMsPerStroke each, not a flat 30 s.
     queue.Focus(true);queue.Push(paste,3000);check(queue.Pop(3000+30001).has_value());
     check(queue.Pop(3000+kTextLimit*kTextMsPerStroke).has_value());
     check(!queue.Pop(3000+kTextLimit*kTextMsPerStroke+1) && queue.LastFailure()==ControlQueue::Failure::Expired);
     queue.Focus(true);for(int i=0;i<4;++i)check(queue.Push({ControlKind::ScrollDown,10,20},4000+i));
     check(queue.Size()==2); // extra wheel steps are dropped, not left to expire
-    check(queue.Push({ControlKind::ScrollUp,10,20},4010) && queue.Size()==3);
+    check(queue.Push({ControlKind::ScrollUp,10,20},4010) && queue.Size()==2); // total scroll steps capped at 2
     const auto normalized=TypableText(L"first\r\nsecond\tline\rthird");check(normalized.Ok()&&normalized.text=="first\nsecond\tline\nthird");
     check(TypableText(L"caf\u00e9").text=="caf\xC3\xA9");                     // UTF-8 on the queue
     check(TypableText(L"\u201Cquoted\u201D \u2014 it\u2019s \u2013 fine\u2026").Ok()); // typographic quotes and dashes never refuse a paste
@@ -155,9 +169,10 @@ int main(){
     check(!hid.Suspend(phoneA,true,phoneB));                  // A locking is not the selected phone's business
     check(hid.Suspended(phoneA) && !hid.Suspended(phoneB));   // and must not stop B's input
     check(hid.Suspend(phoneB,true,phoneB) && hid.Suspended(phoneB)); // the selected phone locking does stop it
-    check(hid.Suspend(phoneB,false,phoneB) && !hid.Suspended(phoneB));
+    check(!hid.Suspend(phoneB,false,phoneB) && !hid.Suspended(phoneB)); // waking does not cancel in-flight input
     check(!hid.Suspend(phoneA,true,none));                    // nothing selected: nothing to cancel
     check(!hid.SetProtocol(phoneA,0,phoneB) && hid.Protocol(phoneA)==0 && hid.Protocol(phoneB)==1);
+    check(hid.SetProtocol(phoneB,0,phoneB) && !hid.SetProtocol(phoneB,1,phoneB));
     check(hid.SuspendedCount()==1);
     hid.Retain(std::set<std::string>{phoneB});                // A disconnects
     check(!hid.Suspended(phoneA) && hid.Protocol(phoneA)==1 && hid.SuspendedCount()==0); // and comes back fresh
@@ -306,6 +321,9 @@ int main(){
     std::string utf8;for(char32_t c:std::u32string(U"a\u00E9\u20AC\U0001F600"))keys::AppendUtf8(utf8,c);
     check(utf8=="a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80" && keys::DecodeUtf8(utf8)==U"a\u00E9\u20AC\U0001F600");
     check(keys::DecodeUtf8("\xC3")==U"\uFFFD" && keys::DecodeUtf8("\xC3(")==U"\uFFFD(");
+    check(keys::DecodeUtf8("\xC0\xAF")==U"\uFFFD\uFFFD" && keys::DecodeUtf8("\xED\xA0\x80")==U"\uFFFD\uFFFD\uFFFD" &&
+          keys::DecodeUtf8("\xF4\x90\x80\x80")==U"\uFFFD\uFFFD\uFFFD\uFFFD");
+    check(keys::RefusalMessage(0x200B).find("U+200B")!=std::string::npos && keys::RefusalMessage(0x0301).find("U+0301")!=std::string::npos);
     // Chunks end on a character and hold at most four keystrokes; a dead accent costs two.
     queue.Focus(true);
     ControlAction accents{ControlKind::Text};accents.text=TypableText(L"\u00E9a\u00E9b\u00E9\u00E9\u00E9").text;
@@ -317,11 +335,11 @@ int main(){
     queue.Focus(true);ControlAction wide{ControlKind::Text};wide.text=TypableText(std::wstring(kTextLimit,L'\u00e9')).text;
     check(wide.text.size()==2*kTextLimit && queue.Push(wide,0) && !queue.Push({ControlKind::Text,0,0,'a'},1));
     queue.Focus(true);ControlAction hundred{ControlKind::Text};hundred.text=TypableText(std::wstring(100,L'\u00e9')).text;
-    queue.Push(hundred,0);check(queue.Pop(40000).has_value());check(!queue.Pop(40001)); // 200 keystrokes get 40 s
+    queue.Push(hundred,0);check(queue.Pop(200*kTextMsPerStroke).has_value());check(!queue.Pop(200*kTextMsPerStroke+1));
     queue.Focus(true);queue.Push({ControlKind::Text,0,0,'a'},0);check(queue.Pop(30000).has_value()); // the 30 s floor stays
     queue.Focus(true);for(int i=0;i<50;++i)queue.Push({ControlKind::Text,0,0,static_cast<unsigned char>('a')},0);
     ControlAction more{ControlKind::Text};more.text=TypableText(std::wstring(150,L'\u00e8')).text;queue.Push(more,100);
-    check(queue.Size()==1 && queue.Pop(100+70000).has_value() && !queue.Pop(100+70001)); // a merged job: 350 keystrokes from the last push
+    check(queue.Size()==1 && queue.Pop(100+350*kTextMsPerStroke).has_value() && !queue.Pop(100+350*kTextMsPerStroke+1)); // a merged job: 350 keystrokes from the last push
     // Shortcuts keep their modifiers through the queue.
     queue.Focus(true);check(queue.Push({ControlKind::Key,0,0,keys::kH,keys::kCommand},50000));
     const auto chordAction=queue.Pop(50001);check(chordAction&&chordAction->key==0x0B&&chordAction->modifiers==keys::kCommand);
@@ -335,6 +353,10 @@ int main(){
     check(is('C',true,false,false,C,0x06) && is('X',true,false,false,C,0x1B) && is('A',true,false,false,C,0x04));
     check(is('Z',true,false,false,C,0x1D) && is('Z',true,true,false,C|S,0x1D) && is('Y',true,false,false,C|S,0x1D));
     check(is('F',true,false,false,C,0x09) && is('H',true,false,false,C,0x0B) && is('1',true,false,false,C,0x1E) && is('0',true,false,false,C,0x27));
+    check(is(0x60,true,false,false,C,keys::k0) && is(0x61,true,false,false,C,0x1E) && is(0x69,true,false,false,C,0x26)); // Ctrl+Numpad 0..9
+    check(is(0xBB,true,false,false,C,keys::kEqual) && is(0xBD,true,false,false,C,keys::kMinus));                        // Ctrl+=, Ctrl+-
+    check(is(0xBC,true,false,false,C,keys::kComma) && is(0xBE,true,false,false,C,keys::kPeriod));                       // Ctrl+,, Ctrl+.
+    check(is(0xDB,true,false,false,C,keys::kLeftBracket) && is(0xDD,true,false,false,C,keys::kRightBracket));           // Ctrl+[, Ctrl+]
     check(is(pc_keys::kSpace,true,false,false,C,0x2C) && is(pc_keys::kTab,true,false,false,C,0x2B) && is(pc_keys::kTab,true,true,false,C|S,0x2B));
     check(Translate('V',true,false,false).route==Route::Paste);                         // Ctrl+V types the PC clipboard
     check(is('V',true,true,false,C,0x19));                                              // Ctrl+Shift+V pastes the phone's

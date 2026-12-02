@@ -216,6 +216,8 @@ bool AudioPipeline::Start() {
     s.packet = av_packet_alloc();
     if (!s.frame || !s.packet) {
         LOGE("[AUDIO] out of memory allocating FFmpeg frame/packet");
+        av_frame_free(&s.frame);
+        av_packet_free(&s.packet);
         return false;
     }
     s.stop = false;
@@ -340,6 +342,8 @@ void AudioPipeline::Flush() {
         if (s.codec) {
             avcodec_flush_buffers(s.codec);
         }
+        swr_free(&s.resampler);
+        s.resamplerFormat = -1;
     }
     s.ClearBuffer();
 }
@@ -349,6 +353,7 @@ void AudioPipeline::StopPlayback() {
 }
 
 void AudioPipeline::SetGain(double gain) {
+    if (!std::isfinite(gain)) return;
     if (gain < 0.0) gain = 0.0;
     if (gain > 1.0) gain = 1.0;
     impl_->gain = static_cast<float>(gain);
@@ -446,9 +451,17 @@ void AudioPipeline::Impl::Enqueue(const float* samples, size_t count) {
         active->PushAudio(samples, count);
     }
     std::lock_guard<std::mutex> lock(bufferMutex);
+    if (count > kCapacityFrames) {
+        // Chunk larger than the whole ring buffer: keep only the newest target window.
+        const size_t keepCount = kTargetFrames < kCapacityFrames ? kTargetFrames : kCapacityFrames;
+        samples += (count - keepCount) * kChannels;
+        count = keepCount;
+    }
     if (frames + count > kMaxFrames) {
         // Latency is building up (clock drift or a burst): drop the oldest audio.
-        const size_t keep = kTargetFrames < frames ? kTargetFrames : frames;
+        const size_t maxKeep = kCapacityFrames > count ? kCapacityFrames - count : 0;
+        const size_t targetKeep = kTargetFrames < maxKeep ? kTargetFrames : maxKeep;
+        const size_t keep = targetKeep < frames ? targetKeep : frames;
         readPos = (readPos + (frames - keep)) % kCapacityFrames;
         frames = keep;
         if (overflowTrims++ < 5) {
@@ -472,20 +485,32 @@ size_t AudioPipeline::Impl::Dequeue(float* out, size_t count) {
         primed = true;
     }
     size_t take = 0;
+    bool silent = false;
     if (primed) {
         take = frames < count ? frames : count;
         // Muted frames are still taken from the buffer, so the sound is not late when it comes back.
         // The recorder got these samples in Enqueue, before this point.
         const float g = muted.load() ? 0.0f : gain.load();
-        for (size_t i = 0; i < take; ++i) {
-            out[i * kChannels] = ring[readPos * kChannels] * g;
-            out[i * kChannels + 1] = ring[readPos * kChannels + 1] * g;
-            readPos = (readPos + 1) % kCapacityFrames;
+        if (g <= 0.0f || !std::isfinite(g)) {
+            // Avoid multiplying NaN/Inf samples by 0.0f (which yields NaN): let WASAPI emit silence.
+            readPos = (readPos + take) % kCapacityFrames;
+            silent = true;
+        } else {
+            for (size_t i = 0; i < take; ++i) {
+                const float l = ring[readPos * kChannels];
+                const float r = ring[readPos * kChannels + 1];
+                out[i * kChannels] = std::isfinite(l) ? l * g : 0.0f;
+                out[i * kChannels + 1] = std::isfinite(r) ? r * g : 0.0f;
+                readPos = (readPos + 1) % kCapacityFrames;
+            }
         }
         frames -= take;
         if (take < count) {
             primed = false;  // ran dry: rebuild the cushion before playing again
         }
+    }
+    if (silent) {
+        return 0;
     }
     if (take < count) {
         memset(out + take * kChannels, 0, (count - take) * kChannels * sizeof(float));
@@ -622,10 +647,10 @@ bool AudioPipeline::Impl::RenderSession(IMMDeviceEnumerator* enumerator) {
             healthy = false;
             break;
         }
-        const UINT32 writable = bufferFrames - padding;
-        if (writable == 0) {
+        if (padding >= bufferFrames) {
             continue;
         }
+        const UINT32 writable = bufferFrames - padding;
         BYTE* data = nullptr;
         hr = render->GetBuffer(writable, &data);
         if (FAILED(hr)) {
@@ -634,7 +659,12 @@ bool AudioPipeline::Impl::RenderSession(IMMDeviceEnumerator* enumerator) {
             break;
         }
         const size_t real = Dequeue(reinterpret_cast<float*>(data), writable);
-        render->ReleaseBuffer(writable, real == 0 ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
+        hr = render->ReleaseBuffer(writable, real == 0 ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
+        if (FAILED(hr)) {
+            LOGW("[AUDIO] ReleaseBuffer failed hr=0x%08lX, reopening the device", hr);
+            healthy = false;
+            break;
+        }
     }
     client->Stop();
     CloseHandle(event);

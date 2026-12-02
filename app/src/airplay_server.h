@@ -6,7 +6,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "media_sink.h"
 
@@ -34,8 +37,12 @@ public:
     bool Running() const { return raop_ != nullptr; }
 
     // Drops every client connection and reopens the listener. Call from the UI
-    // thread in response to WM_APP_SERVER_RESET or a watchdog timeout.
-    void RestartListener();
+    // thread in response to WM_APP_SERVER_RESET or a watchdog timeout. Returns
+    // false if the listener could not restart (mDNS is stopped on failure).
+    bool RestartListener();
+
+    // Pointer-free retrieval of client connection requests signaled by WM_APP_CLIENT_REQUEST.
+    std::vector<ClientInfo> TakeClientRequests();
 
     // Call once a second from the UI thread. Returns true when the client has
     // stopped sending feedback for too long and the listener should be restarted.
@@ -64,4 +71,6 @@ private:
     std::atomic<unsigned> missedFeedback_{0};
     std::atomic<uint64_t> remoteClockOffset_{0};
     std::atomic<double> clientVolumeDb_{0.0};
+    std::mutex clientRequestsMutex_;
+    std::vector<ClientInfo> clientRequests_;
 };

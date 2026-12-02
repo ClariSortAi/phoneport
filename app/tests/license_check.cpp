@@ -50,7 +50,8 @@ void CheckMapping() {
     Check(Map(StoreAnswer(true, true, kNow + 5 * kDay + 1), kNow).daysLeft == 6, "5 days and a second: rounds up to 6");
     Check(Map(StoreAnswer(true, true, kNow + 6 * kDay - 1), kNow).daysLeft == 6, "a second short of 6 days: 6");
     Check(Map(StoreAnswer(true, true, kNow + kDay), kNow).daysLeft == 1, "exactly one day: 1");
-    Check(Map(StoreAnswer(true, true, kNow + 1), kNow).daysLeft == 1, "one second left: 1");
+    Check(Map(StoreAnswer(true, true, kNow + kDay - 1), kNow).daysLeft == 0, "under 24 hours left: 0 (ends today)");
+    Check(Map(StoreAnswer(true, true, kNow + 1), kNow).daysLeft == 0, "one second left: 0 (ends today)");
     Check(Map(StoreAnswer(true, true, kNow), kNow).daysLeft == 0, "expiry now, still active: 0 (last day)");
 
     const auto pastActive = Map(StoreAnswer(true, true, kNow - kDay), kNow);
@@ -167,12 +168,13 @@ void CheckTracker() {
     counting.Record(StoreAnswer(true, true, kNow + 3 * kDay));
     Check(counting.Current(kNow).daysLeft == 3, "day count at the read: 3");
     Check(counting.Current(kNow + kDay).daysLeft == 2, "a day later, no new read: 2");
-    Check(counting.Current(kNow + 3 * kDay - 60).daysLeft == 1, "a minute before expiry: 1");
+    Check(counting.Current(kNow + 3 * kDay - 60).daysLeft == 0, "a minute before expiry: 0 (ends today)");
     Check(!counting.TakeExpiryCheck(kNow + 3 * kDay - 1), "before the expiry: no Store check");
     const auto ended = counting.Current(kNow + 3 * kDay + 60);
     Check(ended.kind == Kind::Trial && ended.daysLeft == 0, "expiry passed on the local clock only: trial, ends today, not locked");
     Check(counting.TakeExpiryCheck(kNow + 3 * kDay + 60), "expiry passed: ask the Store");
     Check(!counting.TakeExpiryCheck(kNow + 3 * kDay + 120), "asked a minute ago: wait");
+    Check(counting.TakeExpiryCheck(kNow + 3 * kDay + 10), "backward clock jump resets expiry-check throttle");
     counting.Record(failed);
     Check(counting.Current(kNow + 3 * kDay + 300).kind == Kind::Trial, "Store check failed: still a trial");
     Check(counting.TakeExpiryCheck(kNow + 3 * kDay + 60 + 600), "Store check failed: ask again after 10 minutes");

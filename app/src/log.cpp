@@ -2,9 +2,11 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <clocale>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 
 namespace applog {
@@ -12,10 +14,23 @@ namespace {
 
 // Start a fresh file once the old one passes this size, so the log cannot grow without bound.
 constexpr long long kMaxLogBytes = 4 * 1024 * 1024;
+constexpr ULONGLONG kReopenBackoffMs = 5000;
 
-std::mutex g_mutex;
-FILE* g_file = nullptr;
-std::wstring g_path;
+// Heap-allocated and intentionally immortal: detached shutdown threads (e.g. a
+// Store license thread timed out at close or a cancelled WinRT callback) may
+// still log while CRT statics are tearing down.
+struct LogState {
+    std::mutex mutex;
+    FILE* file = nullptr;
+    std::wstring path;
+    std::atomic<bool> closed{false};
+    ULONGLONG lastReopenAttempt = 0;
+};
+
+LogState& State() {
+    static LogState* const state = new LogState();
+    return *state;
+}
 
 // Wide strings (%ls) are written as UTF-8. With the default "C" locale a
 // receiver, phone or folder name outside ASCII would cut the line short.
@@ -39,9 +54,9 @@ std::wstring PreviousPath(const std::wstring& path) {
 // that led up to a problem survive the rotation. If the full file cannot be
 // moved (another program holds it open) it is emptied instead. Mutex held,
 // file closed.
-void OpenFresh() {
-    const bool kept = MoveFileExW(g_path.c_str(), PreviousPath(g_path).c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
-    g_file = _wfsopen(g_path.c_str(), kept ? L"a" : L"w", _SH_DENYNO);
+void OpenFresh(LogState& state) {
+    const bool kept = MoveFileExW(state.path.c_str(), PreviousPath(state.path).c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
+    state.file = _wfsopen(state.path.c_str(), kept ? L"a" : L"w", _SH_DENYNO);
 }
 
 void Format(char* line, size_t size, const char* level, const char* message) {
@@ -52,11 +67,28 @@ void Format(char* line, size_t size, const char* level, const char* message) {
              level, message);
 }
 
+void AppendRawWin32(const std::wstring& path, const char* line) {
+    if (path.empty()) return;
+    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(file, line, static_cast<DWORD>(std::strlen(line)), &written, nullptr);
+    CloseHandle(file);
+}
+
 }  // namespace
 
 void Init(const std::wstring& path) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_path = path;
+    LogState& state = State();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.file) {
+        fclose(state.file);
+        state.file = nullptr;
+    }
+    state.path = path;
+    state.closed.store(false, std::memory_order_release);
+    state.lastReopenAttempt = 0;
 
     WIN32_FILE_ATTRIBUTE_DATA info{};
     bool full = false;
@@ -65,64 +97,97 @@ void Init(const std::wstring& path) {
         full = size > kMaxLogBytes;
     }
     if (full) {
-        OpenFresh();
+        OpenFresh(state);
     } else {
-        g_file = _wfsopen(path.c_str(), L"a", _SH_DENYNO);
+        state.file = _wfsopen(path.c_str(), L"a", _SH_DENYNO);
     }
-    if (!g_file) OutputDebugStringW((L"[applog] could not open " + path + L"\n").c_str());
+    if (!state.file) OutputDebugStringW((L"[applog] could not open " + path + L"\n").c_str());
 }
 
 void Shutdown() {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_file) {
-        fclose(g_file);
-        g_file = nullptr;
+    LogState& state = State();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.closed.store(true, std::memory_order_release);
+    if (state.file) {
+        fclose(state.file);
+        state.file = nullptr;
     }
 }
 
 const std::wstring& Path() {
-    return g_path;
+    return State().path;
 }
 
 void Write(const char* level, const char* fmt, ...) {
+    LogState& state = State();
+    if (state.closed.load(std::memory_order_acquire)) {
+        return;
+    }
+
     char message[2048];
+    message[0] = '\0';
     va_list args;
     va_start(args, fmt);
+    int written = -1;
     if (const _locale_t utf8 = Utf8Locale()) {
         // Not the _s form: that one ends the program on a line it cannot format.
-        _vsnprintf_l(message, sizeof(message) - 1, fmt, utf8, args);
+        written = _vsnprintf_l(message, sizeof(message) - 1, fmt, utf8, args);
         message[sizeof(message) - 1] = '\0';
     } else {
-        vsnprintf(message, sizeof(message), fmt, args);
+        written = vsnprintf(message, sizeof(message), fmt, args);
     }
     va_end(args);
+    if (written < 0 && message[0] == '\0') {
+        strcpy_s(message, "[log format error]");
+    }
 
     char line[2200];
     Format(line, sizeof(line), level, message);
 
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_file && _ftelli64(g_file) > kMaxLogBytes) {
-        fclose(g_file);
-        OpenFresh();
-        if (!g_file) OutputDebugStringA("[applog] could not reopen the log after rotation\n");
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.closed.load(std::memory_order_acquire)) {
+        return;
     }
-    if (g_file) {
-        fputs(line, g_file);
-        fflush(g_file);
+    if (!state.file && !state.path.empty()) {
+        const ULONGLONG now = GetTickCount64();
+        if (now - state.lastReopenAttempt >= kReopenBackoffMs) {
+            state.lastReopenAttempt = now;
+            state.file = _wfsopen(state.path.c_str(), L"a", _SH_DENYNO);
+        }
+    }
+    if (state.file && _ftelli64(state.file) > kMaxLogBytes) {
+        fclose(state.file);
+        state.file = nullptr;
+        OpenFresh(state);
+        if (!state.file) {
+            state.lastReopenAttempt = GetTickCount64();
+            OutputDebugStringA("[applog] could not reopen the log after rotation\n");
+        }
+    }
+    if (state.file) {
+        fputs(line, state.file);
+        fflush(state.file);
     }
     OutputDebugStringA(line);
 }
 
 void Emergency(const char* message) {
-    char line[700];
+    LogState& state = State();
+    char line[2200];
     Format(line, sizeof(line), "FATAL", message);
-    // The failing thread may be the one holding the lock, so never wait for it.
-    const bool locked = g_mutex.try_lock();
-    if (g_file) {
-        fputs(line, g_file);
-        fflush(g_file);
+    // The failing thread may hold the log mutex or CRT FILE lock; never block on it
+    // and never touch CRT FILE* without holding the mutex.
+    if (state.mutex.try_lock()) {
+        if (state.file) {
+            fputs(line, state.file);
+            fflush(state.file);
+        } else {
+            AppendRawWin32(state.path, line);
+        }
+        state.mutex.unlock();
+    } else {
+        AppendRawWin32(state.path, line);
     }
-    if (locked) g_mutex.unlock();
     OutputDebugStringA(line);
 }
 

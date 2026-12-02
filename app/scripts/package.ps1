@@ -96,9 +96,8 @@ try {
     }
     $sourceBackend = Join-Path $top 'native-ble-prototype'
     New-Item -ItemType Directory -Path $sourceBackend -Force | Out-Null
-    foreach ($name in @('native_hid_backend.cpp','native_hid_backend.h','absolute_buttons.h','battery_level.h','discovery_window.h','subscriber_selection.h','peer_state.h','test_discovery_window.cpp','README.md','LICENSE-iphone-use')) {
-        Copy-Item -LiteralPath (Join-Path $backend $name) -Destination $sourceBackend
-    }
+    Get-ChildItem -LiteralPath $backend -File | Where-Object { $_.Extension -in @('.h','.cpp','.md') -or $_.Name -eq 'LICENSE-iphone-use' } |
+        Copy-Item -Destination $sourceBackend
     Copy-Item -LiteralPath (Join-Path $repo 'requirements-dev.txt') -Destination $top
     Copy-Item -LiteralPath (Join-Path $repo 'requirements-agent.txt') -Destination $top
     Copy-Item -LiteralPath (Join-Path $repo 'FOR-AGENTS.md') -Destination $top
@@ -118,8 +117,9 @@ try {
         Copy-Item -LiteralPath (Join-Path $root ".deps\vcpkg\ports\$port") -Destination (Join-Path $upstreamDir "vcpkg-ports\$port") -Recurse
     }
     $vcpkgCommit = (git -C (Join-Path $root '.deps\vcpkg') rev-parse HEAD).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $vcpkgCommit) { throw 'Cannot identify the vcpkg source commit.' }
     $uxplayCommit = (git -C $uxplay rev-parse HEAD).Trim()
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot identify the UxPlay source commit.' }
+    if ($LASTEXITCODE -ne 0 -or -not $uxplayCommit) { throw 'Cannot identify the UxPlay source commit.' }
     $uxplayCommit | Set-Content -LiteralPath (Join-Path $sourceApp 'third_party\UxPlay\AIRWINDOWS-UPSTREAM-COMMIT.txt') -Encoding ascii
     @("vcpkg: $vcpkgCommit", "UxPlay: $uxplayCommit", 'FFmpeg overlay: app/vcpkg-ports/ffmpeg. OpenSSL/libplist ports: this directory.') |
         Set-Content -LiteralPath (Join-Path $upstreamDir 'README.txt') -Encoding utf8

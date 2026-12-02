@@ -82,8 +82,11 @@ sealed class McpServer {
         output.NewLine="\n";output.AutoFlush=true;
         Console.SetOut(Console.Error);
         Log("server "+Version()+" ready on standard input and output; "+(front?"foreground":"background")+" input");
-        string line;
-        while((line=input.ReadLine())!=null) {
+        for(;;) {
+            string line;
+            try { line=input.ReadLine(); }
+            catch(IOException e) { Log("the client closed the input stream: "+e.Message);return 0; }
+            if(line==null)break;
             if(line.Trim().Length==0)continue;
             string reply=server.Handle(line);
             if(reply==null)continue;
@@ -93,6 +96,9 @@ sealed class McpServer {
         return 0;
     }
 
+    static bool ValidId(object value) {
+        return value is string || value is int || value is long || value is double || value is decimal;
+    }
     static string Error(object id,int code,string message) {
         return Json.Serialize(new Dictionary<string,object>{{"jsonrpc","2.0"},{"id",id},
             {"error",new Dictionary<string,object>{{"code",code},{"message",message}}}});
@@ -107,12 +113,17 @@ sealed class McpServer {
             var message=parsed as Dictionary<string,object>;
             if(message==null)return Error(null,-32600,"Send one JSON-RPC request object per line; batches are not supported");
             bool hasId=message.TryGetValue("id",out id);
+            if(hasId && !ValidId(id))return Error(null,-32600,"Request id must be a string or number");
             object named;message.TryGetValue("method",out named);
             string method=named as string;
             if(method==null)return hasId && !message.ContainsKey("result") && !message.ContainsKey("error")?Error(id,-32600,"Missing method"):null;
             if(!hasId)return null;
-            object raw;message.TryGetValue("params",out raw);
-            var parameters=raw as Dictionary<string,object>??new Dictionary<string,object>();
+            object raw;
+            var parameters=new Dictionary<string,object>();
+            if(message.TryGetValue("params",out raw) && raw!=null) {
+                parameters=raw as Dictionary<string,object>;
+                if(parameters==null)return Error(id,-32600,"params must be an object");
+            }
             return Json.Serialize(new Dictionary<string,object>{{"jsonrpc","2.0"},{"id",id},{"result",Dispatch(method,parameters)}});
         }
         catch(McpError e) { Log(e.Message);return Error(id,e.Code,e.Message); }
@@ -191,16 +202,23 @@ sealed class McpServer {
                 false,new Dictionary<string,object>{{"commands",Field("string","The commands, separated by semicolons. Example: tap 120 640; wait 500; type \"hello\"; key enter")},{"wait_ms",wait()}},"commands")};
     }
 
-    static double Number(Dictionary<string,object> a,string name,double low,double high) {
+    static double Number(Dictionary<string,object> a,string name,double low,double high,bool integer=false) {
         object value;
         if(!a.TryGetValue(name,out value) || value==null)throw new ArgumentException("Missing argument: "+name+". Nothing was sent.");
         if(!(value is int || value is long || value is decimal || value is double))throw new ArgumentException(name+" must be a number. Nothing was sent.");
         double n=Convert.ToDouble(value,CultureInfo.InvariantCulture);
-        if(Double.IsNaN(n) || n<low || n>high)throw new ArgumentException(name+" must be from "+low.ToString(CultureInfo.InvariantCulture)+" to "+high.ToString(CultureInfo.InvariantCulture)+". Nothing was sent.");
+        if(Double.IsNaN(n) || Double.IsInfinity(n) || n<low || n>high || (integer && n!=Math.Truncate(n)))
+            throw new ArgumentException(name+" must be "+(integer?"an integer ":"")+"from "+low.ToString(CultureInfo.InvariantCulture)+" to "+high.ToString(CultureInfo.InvariantCulture)+". Nothing was sent.");
         return n;
     }
     static bool Given(Dictionary<string,object> a,string name) { object value;return a.TryGetValue(name,out value) && value!=null; }
-    static double Optional(Dictionary<string,object> a,string name,double fallback,double low,double high) { return Given(a,name)?Number(a,name,low,high):fallback; }
+    static double Optional(Dictionary<string,object> a,string name,double fallback,double low,double high,bool integer=false) { return Given(a,name)?Number(a,name,low,high,integer):fallback; }
+    static bool OptionalBool(Dictionary<string,object> a,string name,bool fallback) {
+        if(!Given(a,name))return fallback;
+        object value=a[name];
+        if(!(value is bool))throw new ArgumentException(name+" must be a boolean. Nothing was sent.");
+        return (bool)value;
+    }
     static string Text(Dictionary<string,object> a,string name) {
         object value;
         if(!a.TryGetValue(name,out value) || !(value is string))throw new ArgumentException("Missing text argument: "+name+". Nothing was sent.");
@@ -291,13 +309,30 @@ sealed class McpServer {
         return next;
     }
 
+    static void AppendWarning(Dictionary<string,object> info,string text) {
+        if(String.IsNullOrEmpty(text))return;
+        object existing;
+        if(info.TryGetValue("warning",out existing) && existing is string && ((string)existing).Length>0)
+            info["warning"]=(string)existing+" "+text;
+        else info["warning"]=text;
+    }
+
     object Call(Dictionary<string,object> p) {
         object named;p.TryGetValue("name",out named);
         string name=named as string;
-        if(name==null || !Tools().Any(t=>(string)((Dictionary<string,object>)t)["name"]==name))throw new McpError(-32602,"Unknown tool: "+name);
-        object raw;p.TryGetValue("arguments",out raw);
-        var a=raw as Dictionary<string,object>??new Dictionary<string,object>();
+        var tool=Tools().OfType<Dictionary<string,object>>().FirstOrDefault(t=>(string)t["name"]==name);
+        if(name==null || tool==null)throw new McpError(-32602,"Unknown tool: "+name);
+        object raw;
+        var a=new Dictionary<string,object>();
+        if(p.TryGetValue("arguments",out raw) && raw!=null) {
+            a=raw as Dictionary<string,object>;
+            if(a==null)throw new McpError(-32602,"arguments must be an object");
+        }
         try {
+            var schema=(Dictionary<string,object>)tool["inputSchema"];
+            var allowed=(Dictionary<string,object>)schema["properties"];
+            foreach(string key in a.Keys)
+                if(!allowed.ContainsKey(key))throw new ArgumentException("Unknown argument: "+key+". Nothing was sent.");
             if(name=="phoneport_status")return Status();
             if(name=="phoneport_screenshot")return Screenshot(a);
             return Act(name,a);
@@ -315,6 +350,7 @@ sealed class McpServer {
         bool usable=code=="ready" || code=="idle_image";
         report.Remove("command");
         report["next"]=Next(code,Convert.ToString(report["next"]));
+        report["ready"]=usable;
         report["ready_for_input"]=usable;
         report["server"]="phoneport "+Version();
         if(usable) {
@@ -375,23 +411,23 @@ sealed class McpServer {
         } catch(Exception e) { Log("no receiver status for advice: "+e.Message);return lead+"Call phoneport_status for the next setup step."; }
     }
     object Act(string name,Dictionary<string,object> a) {
-        int wait=(int)Optional(a,"wait_ms",700,0,5000);
+        int wait=(int)Optional(a,"wait_ms",700,0,5000,true);
         // Read every argument before the receiver is contacted, so a wrong call sends nothing.
         double[] at=null;string text=null;int duration=0;bool flick=false;
         switch(name) {
             case "phoneport_tap":at=new[]{Number(a,"x",0,4095),Number(a,"y",0,4095)};break;
             case "phoneport_swipe":
                 at=new[]{Number(a,"x1",0,4095),Number(a,"y1",0,4095),Number(a,"x2",0,4095),Number(a,"y2",0,4095)};
-                object fast;flick=a.TryGetValue("flick",out fast) && fast is bool && (bool)fast;
-                duration=(int)Optional(a,"duration_ms",flick?180:400,50,900);break;
+                flick=OptionalBool(a,"flick",false);
+                duration=(int)Optional(a,"duration_ms",flick?180:400,50,900,true);break;
             case "phoneport_type":
                 text=Text(a,"text").Replace("\r\n","\n").Replace('\r','\n');
                 PhoneKeys.CheckText(text," Nothing was typed.");
                 break;
             case "phoneport_key":text=Text(a,"key");Plan.Key(text);break;
             case "phoneport_batch":
-                // Checks the command names and argument shapes; real sizes are applied below.
-                text=Text(a,"commands");MapBatch(text,new Size(4096,4096),new Size(4096,4096));break;
+                // Validate full batch semantics (down/up balance, wait budget, count, keys/text) before contacting the receiver.
+                text=Text(a,"commands");new Plan(MapBatch(text,new Size(4096,4096),new Size(4096,4096)));break;
         }
         int pid=Resolve();
         int width,height;long age;byte[] before;
@@ -411,9 +447,14 @@ sealed class McpServer {
             case "phoneport_home":batch.Add(new[]{"home"});break;
             case "phoneport_batch":batch.AddRange(MapBatch(text,shown,new Size(width,height)));break;
         }
+        var userPlan=new Plan(batch);
+        bool injectedWake=false;
         // A still screen sends no frames and input needs a fresh one: move the pointer first.
-        if(age>300 && batch[0][0].ToLowerInvariant()!="wake")batch.Insert(0,new[]{"wake"});
-        var plan=new Plan(batch);
+        if(age>300 && userPlan.Input && batch[0][0].ToLowerInvariant()!="wake") {
+            batch.Insert(0,new[]{"wake"});
+            injectedWake=true;
+        }
+        var plan=injectedWake?new Plan(batch,true):userPlan;
         var printed=new StringWriter();var complaints=new StringWriter();int code;
         TextWriter savedOut=Console.Out,savedError=Console.Error;
         long started=(long)Frames.GetTickCount64();
@@ -422,6 +463,7 @@ sealed class McpServer {
         finally { Console.SetOut(savedOut);Console.SetError(savedError); }
         var problems=Lines(complaints.ToString()).OfType<Dictionary<string,object>>().ToList();
         var info=new Dictionary<string,object>{{"action",name.Substring("phoneport_".Length)},{"steps",Lines(printed.ToString())}};
+        foreach(var w in problems.Where(d=>d.ContainsKey("message")))AppendWarning(info,Convert.ToString(w["message"]));
         if(code==1) {
             var problem=problems.FirstOrDefault(d=>d.ContainsKey("error"));
             string error=problem!=null?Convert.ToString(problem["error"]):"The batch stopped";
@@ -430,9 +472,7 @@ sealed class McpServer {
             info["status"]="error";info["error"]=error;info["input_may_have_been_submitted"]=submitted;info["next"]=Advice(pid,error,submitted);
             if(!submitted)return Result(true,info,null,null);
         } else {
-            info["status"]=code==2?"submitted_not_settled":"submitted";
-            var warning=problems.FirstOrDefault(d=>d.ContainsKey("message"));
-            if(warning!=null)info["warning"]=Convert.ToString(warning["message"]);
+            info["status"]=code==2?"submitted_not_settled":code==3?"submitted_cleanup_warning":"submitted";
             info["verify"]="Read the picture. Submitted input is not proof that the phone did it.";
         }
         Thread.Sleep(wait);
@@ -443,8 +483,9 @@ sealed class McpServer {
                 Describe(info,frame,size);
                 int delta=Vision.Difference(before,Vision.Sample(frame.Image));
                 info["change_permille"]=delta;info["screen_changed"]=delta>=30;
-                if(Frames.Number(frame.Meta,"received_tick_ms")<started)info["warning"]="No new picture arrived after the input. The screen did not change, or the stream has stalled.";
-                return Result(code==1,info,data,mime);
+                if(Frames.Number(frame.Meta,"received_tick_ms")<started)
+                    AppendWarning(info,"No new picture arrived after the input. The screen did not change, or the stream has stalled.");
+                return Result(code==1 || code==3,info,data,mime);
             }
         } catch(Exception e) {
             Log("no picture after "+name+": "+e.Message);

@@ -53,6 +53,7 @@
 #include <thread>
 
 #include "log.h"
+#include "package_info.h"
 
 namespace store_license {
 namespace {
@@ -100,7 +101,8 @@ struct Shared {
     std::condition_variable done;
 
     void Notify() {
-        if (!PostMessageW(window, message, 0, 0)) {
+        if (quitting.load(std::memory_order_acquire)) return;
+        if (!PostMessageW(window, message, 0, 0) && !quitting.load(std::memory_order_acquire)) {
             LOGW("[STORE] could not notify the window (error %lu)", GetLastError());
         }
     }
@@ -145,8 +147,7 @@ struct Shared {
 }  // namespace
 
 bool HasPackageIdentity() {
-    UINT32 length = 0;
-    return GetCurrentPackageFullName(&length, nullptr) != APPMODEL_ERROR_NO_PACKAGE;
+    return package_info::HasIdentity();
 }
 
 bool IsElevated() {
@@ -236,18 +237,22 @@ struct StoreLicense::Impl {
 
     static Answer ReadLicense(Shared& state, const StoreContext& context) {
         Answer answer;
-        if (!context) {
+        if (!context || state.quitting.load(std::memory_order_acquire)) {
             return answer;  // the reason was logged when the context failed
         }
         try {
             const auto operation = context.GetAppLicenseAsync();
             if (!Wait(state, operation, kLicenseTimeout)) {
-                LOGW("[STORE] GetAppLicenseAsync %s; keeping the last answer", state.quitting ? "cancelled" : "timed out");
+                if (!state.quitting.load(std::memory_order_acquire)) {
+                    LOGW("[STORE] GetAppLicenseAsync timed out; keeping the last answer");
+                }
                 return answer;
             }
             const StoreAppLicense license = operation.GetResults();
             if (!license) {
-                LOGW("[STORE] GetAppLicenseAsync returned no license; keeping the last answer");
+                if (!state.quitting.load(std::memory_order_acquire)) {
+                    LOGW("[STORE] GetAppLicenseAsync returned no license; keeping the last answer");
+                }
                 return answer;
             }
             answer.ok = true;
@@ -256,14 +261,20 @@ struct StoreLicense::Impl {
             const winrt::hstring sku = license.SkuStoreId();
             answer.fromStore = !sku.empty();
             answer.expires = static_cast<int64_t>(winrt::clock::to_time_t(license.ExpirationDate()));
-            LOGI("[STORE] license: active=%d trial=%d sku=%ls expires=%lld", answer.isActive ? 1 : 0,
-                 answer.isTrial ? 1 : 0, sku.empty() ? L"(none)" : sku.c_str(), static_cast<long long>(answer.expires));
+            if (!state.quitting.load(std::memory_order_acquire)) {
+                LOGI("[STORE] license: active=%d trial=%d sku=%ls expires=%lld", answer.isActive ? 1 : 0,
+                     answer.isTrial ? 1 : 0, sku.empty() ? L"(none)" : sku.c_str(), static_cast<long long>(answer.expires));
+            }
         } catch (const winrt::hresult_error& error) {
-            LOGW("[STORE] GetAppLicenseAsync failed (0x%08lX: %ls); keeping the last answer", Code(error),
-                 error.message().c_str());
+            if (!state.quitting.load(std::memory_order_acquire)) {
+                LOGW("[STORE] GetAppLicenseAsync failed (0x%08lX: %ls); keeping the last answer", Code(error),
+                     error.message().c_str());
+            }
             answer = Answer{};
         } catch (const std::exception& error) {
-            LOGW("[STORE] GetAppLicenseAsync failed (%s); keeping the last answer", error.what());
+            if (!state.quitting.load(std::memory_order_acquire)) {
+                LOGW("[STORE] GetAppLicenseAsync failed (%s); keeping the last answer", error.what());
+            }
             answer = Answer{};
         }
         return answer;
@@ -271,33 +282,71 @@ struct StoreLicense::Impl {
 
     // The reader thread. It owns `state`, not the StoreLicense (see PushLicense).
     static void Loop(const std::shared_ptr<Shared> state) {
-        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        struct DoneGuard {
+            std::shared_ptr<Shared> s;
+            ~DoneGuard() {
+                {
+                    std::lock_guard<std::mutex> lock(s->mutex);
+                    s->readerDone = true;
+                }
+                s->done.notify_all();
+            }
+        } doneGuard{state};
+
+        try {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        } catch (const winrt::hresult_error& error) {
+            if (!state->quitting.load(std::memory_order_acquire)) {
+                LOGW("[STORE] COM could not start on license thread (0x%08lX); no license reads in this run", Code(error));
+            }
+            return;
+        } catch (const std::exception& error) {
+            if (!state->quitting.load(std::memory_order_acquire)) {
+                LOGW("[STORE] COM could not start on license thread (%s); no license reads in this run", error.what());
+            }
+            return;
+        }
         StoreContext context{nullptr};
         try {
             context = StoreContext::GetDefault();
             // A desktop app names the window that owns the Store's dialogs before any call.
             winrt::check_hresult(context.as<::IInitializeWithWindow>()->Initialize(state->window));
             context.OfflineLicensesChanged([state](const StoreContext&, const winrt::Windows::Foundation::IInspectable&) {
-                if (state->quitting) return;  // PhonePort is closing; the log may be closed too
+                if (state->quitting.load(std::memory_order_acquire)) return;
                 LOGI("[STORE] the Store reports a license change");
                 state->Enqueue(Task::Refresh);
             });
         } catch (const winrt::hresult_error& error) {
-            LOGW("[STORE] no StoreContext (0x%08lX: %ls); no license reads in this run", Code(error), error.message().c_str());
+            if (!state->quitting.load(std::memory_order_acquire)) {
+                LOGW("[STORE] no StoreContext (0x%08lX: %ls); no license reads in this run", Code(error), error.message().c_str());
+            }
+            context = nullptr;
+        } catch (const std::exception& error) {
+            if (!state->quitting.load(std::memory_order_acquire)) {
+                LOGW("[STORE] no StoreContext (%s); no license reads in this run", error.what());
+            }
             context = nullptr;
         }
         for (;;) {
-            Task task;
+            Task task = Task::Quit;
             {
                 std::unique_lock<std::mutex> lock(state->mutex);
                 for (;;) {
-                    if (!state->tasks.empty()) break;
+                    if (state->quitting.load(std::memory_order_acquire)) {
+                        task = Task::Quit;
+                        break;
+                    }
+                    if (!state->tasks.empty()) {
+                        task = state->tasks.front();
+                        state->tasks.pop_front();
+                        break;
+                    }
                     // A scheduled re-read that is due becomes a task.
                     const auto now = Clock::now();
                     const auto due = std::find_if(state->later.begin(), state->later.end(), [&](auto at) { return at <= now; });
                     if (due != state->later.end()) {
                         state->later.erase(due);
-                        state->tasks.push_back(Task::Refresh);
+                        task = Task::Refresh;
                         break;
                     }
                     if (state->later.empty()) {
@@ -306,10 +355,8 @@ struct StoreLicense::Impl {
                         state->wake.wait_until(lock, *std::min_element(state->later.begin(), state->later.end()));
                     }
                 }
-                task = state->tasks.front();
-                state->tasks.pop_front();
             }
-            if (task == Task::Quit) {
+            if (task == Task::Quit || state->quitting.load(std::memory_order_acquire)) {
                 break;
             }
             PushLicense(*state, ReadLicense(*state, context));
@@ -321,11 +368,6 @@ struct StoreLicense::Impl {
         // process never ended, and PhonePort could not be opened again. The process ends
         // right after this; Windows frees what is left.
         (void)winrt::detach_abi(context);
-        {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            state->readerDone = true;
-        }
-        state->done.notify_all();
     }
 
     // Window thread: the product is known, open the Store's purchase dialog.
@@ -335,6 +377,7 @@ struct StoreLicense::Impl {
             LOGI("[STORE] opening the purchase dialog for %ls", product.StoreId().c_str());
             request = product.RequestPurchaseAsync();
             request.Completed([state](const IAsyncOperation<StorePurchaseResult>& operation, AsyncStatus status) {
+                if (state->quitting.load(std::memory_order_acquire)) return;
                 Purchase outcome = Purchase::Failed;
                 try {
                     if (status == AsyncStatus::Completed) {
@@ -350,10 +393,15 @@ struct StoreLicense::Impl {
                         case StorePurchaseStatus::ServerError: outcome = Purchase::ServerError; break;
                         }
                     } else {
-                        LOGW("[STORE] purchase dialog ended with status %d", static_cast<int>(status));
+                        const unsigned long code = status == AsyncStatus::Error
+                                                       ? static_cast<unsigned long>(static_cast<int32_t>(operation.ErrorCode()))
+                                                       : 0;
+                        LOGW("[STORE] purchase dialog ended with status %d (0x%08lX)", static_cast<int>(status), code);
                     }
                 } catch (const winrt::hresult_error& error) {
                     LOGW("[STORE] purchase failed (0x%08lX: %ls)", Code(error), error.message().c_str());
+                } catch (const std::exception& error) {
+                    LOGW("[STORE] purchase failed (%s)", error.what());
                 }
                 state->PushPurchase(outcome);
                 if (outcome == Purchase::Succeeded || outcome == Purchase::AlreadyPurchased) {
@@ -364,6 +412,9 @@ struct StoreLicense::Impl {
             });
         } catch (const winrt::hresult_error& error) {
             LOGW("[STORE] the purchase dialog could not open (0x%08lX: %ls)", Code(error), error.message().c_str());
+            state->PushPurchase(Purchase::Failed);
+        } catch (const std::exception& error) {
+            LOGW("[STORE] the purchase dialog could not open (%s)", error.what());
             state->PushPurchase(Purchase::Failed);
         }
     }
@@ -411,6 +462,7 @@ bool StoreLicense::Buy() {
         s.EnsureDialogContext();
         s.lookup = s.purchaseContext.GetStoreProductForCurrentAppAsync();
         s.lookup.Completed([state](const IAsyncOperation<StoreProductResult>& operation, AsyncStatus status) {
+            if (state->quitting.load(std::memory_order_acquire)) return;
             Purchase failure = Purchase::Failed;
             try {
                 if (status == AsyncStatus::Completed) {
@@ -429,17 +481,25 @@ bool StoreLicense::Buy() {
                     LOGW("[STORE] this app's Store listing could not be read (0x%08lX)", static_cast<unsigned long>(error));
                     failure = error == kNotKnownToStore ? Purchase::NotListed : Purchase::Failed;
                 } else {
-                    LOGW("[STORE] GetStoreProductForCurrentAppAsync ended with status %d", static_cast<int>(status));
-                    failure = status == AsyncStatus::Canceled ? Purchase::Failed : Purchase::NetworkError;
+                    const unsigned long code = status == AsyncStatus::Error
+                                                   ? static_cast<unsigned long>(static_cast<int32_t>(operation.ErrorCode()))
+                                                   : 0;
+                    LOGW("[STORE] GetStoreProductForCurrentAppAsync ended with status %d (0x%08lX)", static_cast<int>(status), code);
+                    failure = Purchase::Failed;
                 }
             } catch (const winrt::hresult_error& error) {
                 LOGW("[STORE] this app's Store listing could not be read (0x%08lX: %ls)", Code(error), error.message().c_str());
+            } catch (const std::exception& error) {
+                LOGW("[STORE] this app's Store listing could not be read (%s)", error.what());
             }
             state->PushPurchase(failure);
             state->Enqueue(Task::Refresh);
         });
     } catch (const winrt::hresult_error& error) {
         LOGW("[STORE] the purchase could not start (0x%08lX: %ls)", Code(error), error.message().c_str());
+        state->PushPurchase(Purchase::Failed);
+    } catch (const std::exception& error) {
+        LOGW("[STORE] the purchase could not start (%s)", error.what());
         state->PushPurchase(Purchase::Failed);
     }
     return true;
@@ -467,6 +527,7 @@ RateStart StoreLicense::Rate() {
         s.rateRequest = s.purchaseContext.RequestRateAndReviewAppAsync();
         s.rating = true;
         s.rateRequest.Completed([state](const IAsyncOperation<StoreRateAndReviewResult>& operation, AsyncStatus status) {
+            if (state->quitting.load(std::memory_order_acquire)) return;
             Rating outcome = Rating::Failed;
             try {
                 if (status == AsyncStatus::Completed) {
@@ -482,7 +543,10 @@ RateStart StoreLicense::Rate() {
                     case StoreRateAndReviewStatus::Error: outcome = Rating::Failed; break;
                     }
                 } else {
-                    LOGW("[STORE] rating dialog ended with status %d", static_cast<int>(status));
+                    const unsigned long code = status == AsyncStatus::Error
+                                                   ? static_cast<unsigned long>(static_cast<int32_t>(operation.ErrorCode()))
+                                                   : 0;
+                    LOGW("[STORE] rating dialog ended with status %d (0x%08lX)", static_cast<int>(status), code);
                 }
             } catch (const winrt::hresult_error& error) {
                 LOGW("[STORE] rating failed (0x%08lX: %ls)", Code(error), error.message().c_str());
@@ -493,6 +557,11 @@ RateStart StoreLicense::Rate() {
         });
     } catch (const winrt::hresult_error& error) {
         LOGW("[STORE] the rating dialog could not open (0x%08lX: %ls)", Code(error), error.message().c_str());
+        s.rating = false;
+        s.rateRequest = nullptr;
+        return RateStart::Unavailable;
+    } catch (const std::exception& error) {
+        LOGW("[STORE] the rating dialog could not open (%s)", error.what());
         s.rating = false;
         s.rateRequest = nullptr;
         return RateStart::Unavailable;
@@ -527,18 +596,36 @@ void StoreLicense::Refresh() {
 std::vector<Event> StoreLicense::Take() {
     Impl& s = *impl_;
     std::vector<Event> taken;
-    StoreProduct product{nullptr};
+    winrt::agile_ref<StoreProduct> agileProduct;
+    bool hasProduct = false;
     {
         std::lock_guard<std::mutex> lock(s.shared->mutex);
         taken.swap(s.shared->events);
         if (s.shared->productReady) {
             s.shared->productReady = false;
-            product = s.shared->product.get();
+            agileProduct = std::move(s.shared->product);
             s.shared->product = nullptr;
+            hasProduct = true;
         }
     }
-    if (product) {
-        s.StartPurchaseDialog(product);  // this is the window's thread
+    if (hasProduct) {
+        StoreProduct product{nullptr};
+        try {
+            product = agileProduct.get();
+        } catch (const winrt::hresult_error& error) {
+            LOGW("[STORE] could not resolve Store product on UI thread (0x%08lX: %ls)", Code(error), error.message().c_str());
+        } catch (const std::exception& error) {
+            LOGW("[STORE] could not resolve Store product on UI thread (%s)", error.what());
+        }
+        if (product) {
+            s.StartPurchaseDialog(product);  // this is the window's thread
+        } else {
+            s.buying = false;
+            Event failed;
+            failed.type = Event::Type::Purchase;
+            failed.outcome = Purchase::Failed;
+            taken.push_back(failed);
+        }
     }
     for (const Event& event : taken) {
         if (event.type == Event::Type::Purchase) {
@@ -552,20 +639,27 @@ std::vector<Event> StoreLicense::Take() {
 
 void StoreLicense::Stop() {
     Impl& s = *impl_;
+    s.shared->quitting.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(s.shared->mutex);
         s.shared->closed = true;
+        s.shared->tasks.clear();
+        s.shared->later.clear();
+        s.shared->tasks.push_back(Task::Quit);
     }
-    s.shared->quitting = true;
+    s.shared->wake.notify_all();
     // A purchase or rating dialog still open is cancelled, not waited for: its handler finds
     // the shared state closed and posts nothing.
     const auto cancel = [](const auto& operation, const char* what) {
-        if (!operation || operation.Status() != AsyncStatus::Started) return;
+        if (!operation) return;
         try {
+            if (operation.Status() != AsyncStatus::Started) return;
             operation.Cancel();
             LOGI("[STORE] %s still open at close: cancelled", what);
         } catch (const winrt::hresult_error& error) {
             LOGW("[STORE] could not cancel the %s on close (0x%08lX)", what, Code(error));
+        } catch (...) {
+            LOGW("[STORE] could not cancel the %s on close", what);
         }
     };
     cancel(s.lookup, "purchase");
@@ -579,7 +673,6 @@ void StoreLicense::Stop() {
     if (!s.worker.joinable()) {
         return;
     }
-    s.shared->Enqueue(Task::Quit);
     // The reader thread leaves its loop within a poll of its wait. It is not waited for
     // without limit: a thread stuck inside the Store library must not keep a closed PhonePort
     // alive. A PhonePort that never exits holds the single-instance mutex, so the next start

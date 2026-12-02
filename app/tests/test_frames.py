@@ -55,3 +55,13 @@ def test_data_folder_without_localappdata(monkeypatch):
     monkeypatch.setattr(airwindows_frames, "package_family", lambda pid: None)
     with pytest.raises(OSError, match="LOCALAPPDATA"):
         receiver_data_folder(123)
+
+
+def test_reader_validates_pid_timeout_and_json_destination():
+    with pytest.raises(ValueError, match="positive"):
+        airwindows_frames.AirPlayReader(0)
+    reader = airwindows_frames.AirPlayReader(123)
+    with pytest.raises(ValueError, match="timeout"):
+        reader.grab(timeout=0)
+    with pytest.raises(ValueError, match="\\.json"):
+        reader.save(Path("bad.json"))

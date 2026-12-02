@@ -33,7 +33,8 @@ State Map(const Answer& answer, int64_t now) {
         return state;  // days left unknown
     }
     const int64_t remaining = answer.expires - now;
-    state.daysLeft = remaining <= 0 ? 0 : static_cast<int>((remaining + kDay - 1) / kDay);
+    // The final 24 hours count as 0 ("Trial ends today", and the rating line stays quiet).
+    state.daysLeft = remaining < kDay ? 0 : static_cast<int>((remaining + kDay - 1) / kDay);
     return state;
 }
 
@@ -64,7 +65,11 @@ State Tracker::Current(int64_t now) const {
 
 bool Tracker::TakeExpiryCheck(int64_t now) {
     if (purchased || !last || !last->fromStore || !last->isActive || !last->isTrial || last->expires <= 0 ||
-        last->expires >= kNoExpiry || now < last->expires || now < nextExpiryCheck) {
+        last->expires >= kNoExpiry || now < last->expires) {
+        return false;
+    }
+    // Guard against a backward wall-clock jump stalling checks indefinitely.
+    if (now < nextExpiryCheck && nextExpiryCheck - now <= 10 * 60) {
         return false;
     }
     nextExpiryCheck = now + 10 * 60;

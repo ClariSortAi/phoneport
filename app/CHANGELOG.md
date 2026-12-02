@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.4 (2026-12-02)
+
+Software checks only; not yet tried on a physical iPhone.
+
+- `iosctl` and `iosctl --mcp` now start cleanly when launched without a console window (for example, `DETACHED_PROCESS` spawns by GUI MCP hosts). Previously `Console.OutputEncoding` threw an `IOException` on startup before handling any command or JSON-RPC message.
+- `PhonePort-1.0.4-source.zip` now includes all headers in `native-ble-prototype/` (fixing the missing `key_strokes.h` in 1.0.3) and `check-package.py` verifies them.
+- Moving the Windows network and firewall check onto a background worker thread prevents periodic COM/firewall scans from stalling the receiver UI thread. The firewall check also verifies default inbound action, `RemoteAddresses`/`InterfaceTypes` rule scope, and case-insensitive path matching, and opens `ms-settings:network-status` when both Wi-Fi and wired networks are Public.
+- Self-test runs no longer copy or write `settings.ini` (settings are marked read-only before first-run carry-over). Settings saves are atomic (`settings.ini.tmp` + `MoveFileExW`) with a UTF-16LE BOM, and `UpdateControlUi()` coalesces multiple field updates into a single write.
+- Trial last-day countdown now shows "Trial ends today" (`daysLeft = 0`) throughout the final 24 hours and suppresses the rating nudge during that window. The Store license tracker also guards against backward system-clock jumps, logs full WinRT error codes on purchase failures, and avoids stale UI notifications during shutdown.
+- Pre-submission text refusals (`WM_CHAR` and `PasteToPhone`) now report the error in the status bar without disarming phone control or dropping queued input, and pasted text is normalized to Unicode NFC so decomposed accents type cleanly.
+- Improved native BLE HID reliability: bounded async WinRT calls, atomic dual-service advertising rollback, dead-key accent cleanup (`Escape`) on canceled `Type()`, keyboard-first release order in `Stop()`, eviction of disconnected `peerDevices`, and support for Ctrl+numpad and Ctrl+punctuation shortcuts (`-`, `=`, `,`, `.`, `[`, `]`).
+- Hardened the local frame pipe (`FrameServer`), capture directory creation, D3D11 device-loss handling, WASAPI audio ring-buffer bounds and non-finite sample sanitization, AirPlay pointer-free UI notifications and volume reset on disconnect, recorder timestamp/audio skew handling, and Windows mDNS `SOCKET` handling with multicast join retry.
+- Setup Guide now scrolls vertically on short windows, shows the selected phone name on step 3, notes when more than three phones are paired, closes automatically when a Store trial locks, and matches its close button fill to the panel background.
+- Improved `iosctl` and MCP server reliability: accurate `input_may_have_been_submitted` tracking, `LockBits`-accelerated `grid`, inspect-mode polling for `Idle()` and `wake`, stroke-scaled typing drain timeout, strict JSON-RPC/argument validation, FIFO newline/tab delivery via `WM_APP_IOSCTL_INPUT` (`wParam=3`), and `code == 3` cleanup warning propagation.
+
 ## 1.0.3 (2026-11-30)
 
 - Home works as soon as the iPhone is paired. The Home button now sends Command+H. It used to send the accessory's Button 2, which goes Home only after Button 2 is assigned to Home in the iPhone's AssistiveTouch settings. Right-click inside the picture still sends Button 2, and assigning it is now optional. The setup guide says so.

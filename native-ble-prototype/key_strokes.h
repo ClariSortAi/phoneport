@@ -17,6 +17,8 @@ constexpr uint8_t kModifierMask = 0x0F; // left-hand modifiers only
 // HID keyboard usages (Usage Page 0x07).
 constexpr uint8_t kA = 0x04, kH = 0x0B, kV = 0x19, kZ = 0x1D, k1 = 0x1E, k0 = 0x27;
 constexpr uint8_t kEnter = 0x28, kEscape = 0x29, kBackspace = 0x2A, kTab = 0x2B, kSpace = 0x2C;
+constexpr uint8_t kMinus = 0x2D, kEqual = 0x2E, kLeftBracket = 0x2F, kRightBracket = 0x30;
+constexpr uint8_t kComma = 0x36, kPeriod = 0x37;
 constexpr uint8_t kPageUp = 0x4B, kDelete = 0x4C, kPageDown = 0x4E;
 constexpr uint8_t kRight = 0x4F, kLeft = 0x50, kDown = 0x51, kUp = 0x52;
 
@@ -157,28 +159,40 @@ inline size_t StrokeCount(char32_t c) {
     return CharStrokes(c, strokes) ? strokes.size() : 0;
 }
 
+// Decodes one UTF-8 code point starting at `pos` and advances `pos`. Rejects overlong
+// sequences, UTF-16 surrogates and values above U+10FFFF (returning U+FFFD and advancing 1 byte).
+inline char32_t NextUtf8(std::string_view text, size_t& pos) {
+    if (pos >= text.size()) return 0;
+    const auto lead = static_cast<unsigned char>(text[pos]);
+    const int length = lead < 0x80 ? 1 : (lead >> 5) == 6 ? 2 : (lead >> 4) == 14 ? 3 : (lead >> 3) == 30 ? 4 : 0;
+    if (length == 0 || pos + static_cast<size_t>(length) > text.size()) { ++pos; return 0xFFFD; }
+    char32_t value = length == 1 ? lead : length == 2 ? (lead & 0x1F) : length == 3 ? (lead & 0x0F) : (lead & 0x07);
+    for (int k = 1; k < length; ++k) {
+        const auto next = static_cast<unsigned char>(text[pos + static_cast<size_t>(k)]);
+        if ((next & 0xC0) != 0x80) { ++pos; return 0xFFFD; }
+        value = (value << 6) | (next & 0x3F);
+    }
+    const char32_t minValue = length == 1 ? 0 : length == 2 ? 0x80 : length == 3 ? 0x800 : 0x10000;
+    if (value < minValue || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF)) {
+        ++pos;
+        return 0xFFFD;
+    }
+    pos += static_cast<size_t>(length);
+    return value;
+}
+
 // UTF-8 as the queue carries text. Invalid bytes decode to U+FFFD, which cannot be typed.
 inline std::u32string DecodeUtf8(std::string_view text) {
     std::u32string out;
-    for (size_t i = 0; i < text.size();) {
-        const auto lead = static_cast<unsigned char>(text[i]);
-        const int length = lead < 0x80 ? 1 : (lead >> 5) == 6 ? 2 : (lead >> 4) == 14 ? 3 : (lead >> 3) == 30 ? 4 : 0;
-        if (length == 0 || i + length > text.size()) { out.push_back(0xFFFD); ++i; continue; }
-        char32_t value = length == 1 ? lead : length == 2 ? (lead & 0x1F) : length == 3 ? (lead & 0x0F) : (lead & 0x07);
-        bool valid = true;
-        for (int k = 1; k < length; ++k) {
-            const auto next = static_cast<unsigned char>(text[i + k]);
-            if ((next & 0xC0) != 0x80) { valid = false; break; }
-            value = (value << 6) | (next & 0x3F);
-        }
-        if (!valid) { out.push_back(0xFFFD); ++i; continue; }
-        out.push_back(value);
-        i += length;
+    size_t i = 0;
+    while (i < text.size()) {
+        out.push_back(NextUtf8(text, i));
     }
     return out;
 }
 
 inline void AppendUtf8(std::string& out, char32_t c) {
+    if (c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) c = 0xFFFD;
     if (c < 0x80) out += char(c);
     else if (c < 0x800) { out += char(0xC0 | (c >> 6)); out += char(0x80 | (c & 0x3F)); }
     else if (c < 0x10000) { out += char(0xE0 | (c >> 12)); out += char(0x80 | ((c >> 6) & 0x3F)); out += char(0x80 | (c & 0x3F)); }
@@ -192,12 +206,17 @@ inline size_t Utf8Length(unsigned char lead) {
 
 // The status line's words for a character that stopped text, quoted when it is visible.
 inline std::string RefusalMessage(char32_t c) {
+    const bool invisibleOrCombining =
+        c < 0x20 || (c >= 0x7F && c < 0xA0) || c == 0xAD || c == 0xFFFD || c == 0xFEFF ||
+        (c >= 0x0300 && c <= 0x036F) || (c >= 0x200B && c <= 0x200F) ||
+        (c >= 0x2028 && c <= 0x202F) || (c >= 0x2060 && c <= 0x206F) ||
+        (c >= 0xD800 && c <= 0xDFFF) || c > 0x10FFFF;
     std::string shown;
-    if (c < 0x20 || (c >= 0x7F && c < 0xA0) || c == 0xFFFD || (c >= 0xD800 && c < 0xE000)) {
+    if (invisibleOrCombining) {
         static const char digits[] = "0123456789ABCDEF";
         shown = "U+";
         bool started = false;
-        for (int shift = 20; shift >= 0; shift -= 4) {
+        for (int shift = 28; shift >= 0; shift -= 4) {
             const unsigned nibble = (c >> shift) & 0xF;
             if (nibble || started || shift < 16) { shown += digits[nibble]; started = true; }
         }

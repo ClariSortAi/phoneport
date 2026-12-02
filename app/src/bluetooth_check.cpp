@@ -34,11 +34,13 @@ Adapter Probe() {
             result = Adapter::Missing;
             LOGW("[BT] adapter check: no Bluetooth adapter; phone control is unavailable, mirroring is not affected");
         } else {
+            const bool lowEnergy = adapter.IsLowEnergySupported();
             const bool peripheral = adapter.IsPeripheralRoleSupported();
-            result = peripheral ? Adapter::Ready : Adapter::NoPeripheral;
+            const bool capable = lowEnergy && peripheral;
+            result = capable ? Adapter::Ready : Adapter::NoPeripheral;
             LOGI("[BT] adapter check: low energy=%d peripheral role=%d central role=%d",
-                 adapter.IsLowEnergySupported() ? 1 : 0, peripheral ? 1 : 0, adapter.IsCentralRoleSupported() ? 1 : 0);
-            if (!peripheral) {
+                 lowEnergy ? 1 : 0, peripheral ? 1 : 0, adapter.IsCentralRoleSupported() ? 1 : 0);
+            if (!capable) {
                 LOGW("[BT] adapter check: the adapter has no Bluetooth LE peripheral role; phone control is unavailable");
             }
         }

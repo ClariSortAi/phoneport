@@ -276,7 +276,10 @@ void DrawButton(const DRAWITEMSTRUCT& item, const ButtonLook& look, HFONT textFo
     const bool hot = IsHot(button) && !disabled;
     const bool focus = (item.itemState & ODS_FOCUS) != 0 && (item.itemState & ODS_NOFOCUSRECT) == 0;
 
-    COLORREF fill = kChrome;
+    const ULONG_PTR stored = reinterpret_cast<ULONG_PTR>(GetPropW(button, kBehindProperty));
+    const COLORREF surface = stored ? static_cast<COLORREF>(stored & 0x00FFFFFF) : kChrome;
+
+    COLORREF fill = surface;
     COLORREF line = CLR_INVALID;
     COLORREF ink = disabled ? kTextOff : kText;
     switch (look.kind) {
@@ -285,7 +288,7 @@ void DrawButton(const DRAWITEMSTRUCT& item, const ButtonLook& look, HFONT textFo
         line = kControlLine;
         break;
     case ButtonKind::Subtle:
-        fill = down ? kControlDown : hot ? kControlHot : kChrome;
+        fill = down ? kControlDown : hot ? kControlHot : surface;
         break;
     case ButtonKind::Accent:
         fill = disabled ? kControl : down ? kAccent : hot ? kAccentHot : kAccent;
@@ -302,8 +305,7 @@ void DrawButton(const DRAWITEMSTRUCT& item, const ButtonLook& look, HFONT textFo
     HBITMAP bitmap = CreateCompatibleBitmap(item.hDC, width, height);
     HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
     const RECT local{0, 0, width, height};
-    const ULONG_PTR stored = reinterpret_cast<ULONG_PTR>(GetPropW(button, kBehindProperty));
-    HBRUSH behind = CreateSolidBrush(stored ? static_cast<COLORREF>(stored & 0x00FFFFFF) : kChrome);
+    HBRUSH behind = CreateSolidBrush(surface);
     FillRect(dc, &local, behind);
     DeleteObject(behind);
     FillRounded(dc, local, Dip(button, 5), fill, line);

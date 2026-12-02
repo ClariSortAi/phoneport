@@ -56,7 +56,7 @@ sealed class Plan {
             if(quote!='\0') {
                 if(ch=='\0')throw new ArgumentException("Unclosed command quote");
                 if(ch==quote)quote='\0';
-                else if(ch=='\\' && i+1<text.Length && text[i+1]==quote){word.Append(quote);i++;}
+                else if(ch=='\\' && i+1<text.Length && (text[i+1]==quote || text[i+1]=='\\')){word.Append(text[i+1]);i++;}
                 else word.Append(ch);
                 continue;
             }
@@ -79,10 +79,10 @@ sealed class Plan {
         if(script.Length>16384)throw new ArgumentException("Command batch is too long");
         return Tokenize(script);
     }
-    internal Plan(string script):this(Bounded(script)) {}
+    internal Plan(string script):this(Bounded(script),false) {}
     // Commands already split into words. The MCP server builds its batches this way, so
     // text to type needs no quoting. Every rule below applies to both entry points.
-    internal Plan(IEnumerable<string[]> batch) {
+    internal Plan(IEnumerable<string[]> batch,bool injectedWake=false) {
         bool held=false;int heldWait=0,totalWait=0;
         foreach(var tokens in batch) {
             if(tokens==null || tokens.Length==0)throw new ArgumentException("Empty command");
@@ -122,7 +122,8 @@ sealed class Plan {
             Input|=action;Control|=action || c.Name=="preflight";Commands.Add(c);
         }
         if(held)throw new ArgumentException("down must have a matching up in the same batch");
-        if(Commands.Count==0 || Commands.Count>64)throw new ArgumentException("Use 1-64 commands per batch");
+        int maxCommands=injectedWake && Commands.Count>0 && Commands[0].Name=="wake"?65:64;
+        if(Commands.Count==0 || Commands.Count>maxCommands)throw new ArgumentException("Use 1-64 commands per batch");
         if(Commands.Skip(1).Any(c=>c.Name=="wake"))throw new ArgumentException("wake must be the first command in a batch");
         if(Commands.Any(c=>c.Name=="snapshot") && Commands.Count!=1)throw new ArgumentException("snapshot is a standalone observation; never mix retained images with input or verification");
     }
@@ -139,14 +140,18 @@ sealed class Targets {
         if(path==null)return;
         if(new FileInfo(path).Length>65536)throw new ArgumentException("Target map is too large");
         var map=Frames.Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(path));
+        if(map==null)throw new ArgumentException("Invalid target map JSON");
         Width=(int)Frames.Number(map,"width");Height=(int)Frames.Number(map,"height");
         if(Width<1 || Height<1 || Width>4096 || Height>4096)throw new ArgumentException("Invalid target-map dimensions");
-        var values=(Dictionary<string,object>)map["targets"];
+        object rawTargets;
+        if(!map.TryGetValue("targets",out rawTargets))throw new ArgumentException("Target map is missing targets");
+        var values=rawTargets as Dictionary<string,object>;
+        if(values==null)throw new ArgumentException("targets must be an object");
         if(values.Count>256)throw new ArgumentException("Too many targets");
         foreach(var entry in values) {
             if(!System.Text.RegularExpressions.Regex.IsMatch(entry.Key,"^[a-zA-Z0-9_-]{1,64}$"))throw new ArgumentException("Invalid target name");
-            var xy=(System.Collections.IList)entry.Value;
-            if(xy.Count!=2)throw new ArgumentException("Targets require x,y");
+            var xy=entry.Value as System.Collections.IList;
+            if(xy==null || xy.Count!=2)throw new ArgumentException("Targets require x,y");
             foreach(object value in xy)if(!(value is int || value is long || value is double || value is decimal))throw new ArgumentException("Target coordinates must be numbers");
             double x=Convert.ToDouble(xy[0],CultureInfo.InvariantCulture),y=Convert.ToDouble(xy[1],CultureInfo.InvariantCulture);
             Desktop.Map(new Rectangle(0,0,Width,Height),Width,Height,x,y);Values.Add(entry.Key,new[]{x,y});
@@ -164,13 +169,16 @@ static class Program {
     static PhoneFrame Read(int pid,FrameSession session,bool control) {
         var frame=Frames.Read(pid);try{session.Check(frame,control);return frame;}catch{frame.Dispose();throw;}
     }
-    static void Idle(int pid,FrameSession session) {
+    static void Idle(int pid,FrameSession session,int timeoutMs=3500) {
         long after=(long)Frames.GetTickCount64(),previous=0;
         Thread.Sleep(180);var timer=Stopwatch.StartNew();int quiet=0;
-        while(timer.ElapsedMilliseconds<3500) {
-            using(var frame=Read(pid,session,true)) {
-                long tick=Frames.Number(frame.Meta,"control_tick_ms");
-                if(Frames.Drained(frame.Meta,after)) {if(tick!=previous)quiet++;}else quiet=0;
+        while(timer.ElapsedMilliseconds<timeoutMs) {
+            using(var probe=Frames.Read(pid,false,true)) {
+                if(!Frames.Flag(probe.Meta,"mirror_active") || Frames.Flag(probe.Meta,"mirror_paused"))
+                    throw new InvalidDataException("Mirroring stopped or paused while waiting for input to finish");
+                session.Check(probe,true);
+                long tick=Frames.Number(probe.Meta,"control_tick_ms");
+                if(Frames.Drained(probe.Meta,after)) {if(tick!=previous)quiet++;}else quiet=0;
                 previous=tick;
                 if(quiet==2)return;
             }
@@ -190,7 +198,7 @@ static class Program {
         }
     }
     internal static int Execute(int pid,Plan plan,Targets targets,bool keep,bool foreground=false) {
-        var session=new FrameSession();Desktop desktop=null;byte[] baseline=null;int hold=-1;bool submitted=false; // -1: per-gesture default (flick 40 ms, page 300 ms)
+        var session=new FrameSession();Desktop desktop=null;byte[] baseline=null;int hold=-1; // -1: per-gesture default (flick 40 ms, page 300 ms)
         var total=Stopwatch.StartNew();
         try {
             if(plan.Commands[0].Name=="snapshot") {
@@ -208,25 +216,31 @@ static class Program {
                 long before;
                 using(var idle=Frames.Read(pid,true)) {
                     session.Check(idle,true);
+                    Geometry(plan,targets,idle);
                     if(Frames.Flag(idle.Meta,"control_busy"))throw new InvalidOperationException("Receiver is processing input; observe before starting another batch");
                     before=Frames.Number(idle.Meta,"received_tick_ms");
-                    desktop=new Desktop(pid,keep,foreground);desktop.Prepare(idle);submitted=true;desktop.Wake();
+                    desktop=new Desktop(pid,keep,foreground);desktop.Prepare(idle);desktop.Wake();
                 }
                 // A new frame separates a static screen from a stalled stream.
                 // Require two consecutive idle probes: wake's second move can still be queued
                 // after the first, and the batch would then be refused as busy.
                 var waited=Stopwatch.StartNew();bool awake=false;int idleProbes=0;
                 while(!awake && waited.ElapsedMilliseconds<1500) {
-                    using(var probe=Frames.Read(pid,true))
+                    using(var probe=Frames.Read(pid,false,true)) {
+                        if(!Frames.Flag(probe.Meta,"mirror_active") || Frames.Flag(probe.Meta,"mirror_paused"))
+                            throw new InvalidDataException("Mirroring stopped or paused while waking the stream");
+                        session.Check(probe,true);
                         idleProbes=Frames.Number(probe.Meta,"received_tick_ms")>before && !Frames.Flag(probe.Meta,"control_busy")?idleProbes+1:0;
+                    }
                     awake=idleProbes>=2;
                     if(!awake)Thread.Sleep(30);
                 }
                 if(!awake) {
                     // Moves reach the phone only while control is on; say which layer failed.
-                    bool controlOn;using(var check=Frames.Read(pid,true))controlOn=Frames.Flag(check.Meta,"control_focused");
+                    bool controlOn;using(var check=Frames.Read(pid,false,true))controlOn=Frames.Flag(check.Meta,"control_focused");
                     throw new TimeoutException(controlOn?"No new frame after moving the pointer; the mirror may be stalled. No press was sent."
-                        :"Phone control is off, so the pointer did not move. Click the mirrored phone (or begin the batch with a tap) to turn it on. No press was sent.");
+                        :foreground?"Phone control is off, so the pointer did not move. Click the mirrored phone (or begin the batch with a tap) to turn it on. No press was sent."
+                        :"Phone control did not stay on in PhonePort, so the pointer did not move. Ensure the PhonePort window is not minimized and Bluetooth control is ready. No press was sent.");
                 }
                 Output(new{command="wake",status="awake",waited_ms=waited.ElapsedMilliseconds,button_pressed=false});
             }
@@ -250,6 +264,7 @@ static class Program {
                 if(c.Name=="hold"){hold=(int)c.N(0);continue;}
                 if(c.Name=="targets"){Output(new{command=c.Name,width=targets.Width,height=targets.Height,targets=targets.Values});continue;}
                 if(c.Name=="settle") {
+                    if(baseline==null)throw new InvalidOperationException("No comparable baseline; perform one input before settle");
                     var timer=Stopwatch.StartNew();byte[] prior=null;bool changed=false;int stable=0,cap=c.Args.Length==0?2500:(int)c.N(0);
                     while(timer.ElapsedMilliseconds<cap) {
                         using(var f=Read(pid,session,plan.Control)) {
@@ -263,6 +278,7 @@ static class Program {
                     Output(new{command=c.Name,status=stable>=2?"settled":changed?"unstable":"unchanged",elapsed_ms=timer.ElapsedMilliseconds,semantic_success="not_checked"});
                     if(stable<2)return 2;baseline=prior;continue;
                 }
+                int idleTimeout=3500;
                 using(var frame=Read(pid,session,plan.Control)) {
                     switch(c.Name) {
                         case "status":Output(frame.Meta);continue;
@@ -276,7 +292,7 @@ static class Program {
                             var sample=Vision.Sample(frame.Image);int delta=Vision.Difference(baseline,sample);baseline=sample;
                             Output(new{command=c.Name,permille=delta,changed=delta>=30,semantic_success="not_checked"});continue;
                     }
-                    baseline=Vision.Sample(frame.Image);desktop.Prepare(frame);submitted=true;
+                    baseline=Vision.Sample(frame.Image);desktop.Prepare(frame);
                     switch(c.Name) {
                         case "tap":desktop.Tap(c.N(0),c.N(1));break;
                         case "go":var point=targets.Get(c.Args[0],frame);desktop.Tap(point[0],point[1]);break;
@@ -291,15 +307,14 @@ static class Program {
                         case "swipe":case "flick":desktop.Swipe(c.N(0),c.N(1),c.N(2),c.N(3),c.Args.Length==5?(int)c.N(4):c.Name=="flick"?180:400,c.Name=="flick"?(hold<0?40:hold):40,c.Name=="flick");break; // a longer still press on a list row reads as a tap
                         case "page":
                             bool right=c.Args[0]=="right";desktop.Swipe(frame.Width*(right?.88:.12),frame.Height*.78,frame.Width*(right?.12:.88),frame.Height*.78,180,hold<0?300:hold,true);break; // Home Screen paging needs the dwell
-                        case "type":desktop.Type(c.Args[0]);break;
-                        case "key":
-                            var press=Plan.Key(c.Args[0]);
-                            if(press.Vk!=0)desktop.Press(press.Vk);else desktop.Shortcut(press.Usage,press.Modifiers);
-                            break;
+                        case "type":
+                            idleTimeout=Math.Max(3500,PhoneKeys.StrokeEstimate(c.Args[0])*340+2000);
+                            desktop.Type(c.Args[0]);break;
+                        case "key":desktop.PressOrShortcut(Plan.Key(c.Args[0]));break;
                     }
                     Output(new{command=c.Name,status="submitted",physical_result="verify_by_observation"});
                 }
-                if(c.Name!="down" && c.Name!="move")Idle(pid,session);
+                if(c.Name!="down")Idle(pid,session,idleTimeout);
             }
             if(desktop!=null) {
                 var completed=desktop;desktop=null;completed.Dispose();
@@ -307,15 +322,32 @@ static class Program {
             }
             return 0;
         } catch(Exception e) {
-            Console.Error.WriteLine(Frames.Json.Serialize(new{status="error",error=e.Message,input_may_have_been_submitted=submitted,replayed=false}));return 1;
+            bool mayHaveSubmitted=desktop!=null && desktop.Submitted;
+            Console.Error.WriteLine(Frames.Json.Serialize(new{status="error",error=e.Message,input_may_have_been_submitted=mayHaveSubmitted,replayed=false}));return 1;
         } finally {
             if(desktop!=null){desktop.Dispose();if(desktop.RestoreWarning!=null)Console.Error.WriteLine(Frames.Json.Serialize(new{status="warning",message=desktop.RestoreWarning}));}
+        }
+    }
+    static void ConfigureUtf8Console() {
+        var utf8=new System.Text.UTF8Encoding(false);
+        try { Console.OutputEncoding=utf8; }
+        catch(IOException) {
+            // GUI hosts (including MCP hosts on Windows) spawn iosctl with DETACHED_PROCESS
+            // and redirected stdio pipes; SetConsoleOutputCP throws IOException without a console.
+            try {
+                var writer=new StreamWriter(Console.OpenStandardOutput(),utf8){AutoFlush=true};
+                Console.SetOut(writer);
+            } catch(IOException) {}
+            try {
+                var err=new StreamWriter(Console.OpenStandardError(),utf8){AutoFlush=true};
+                Console.SetError(err);
+            } catch(IOException) {}
         }
     }
     static int Main(string[] args) {
         try {
             // Results name characters outside ASCII (a refused "П"); the console code page would print "?".
-            Console.OutputEncoding=new System.Text.UTF8Encoding(false);
+            ConfigureUtf8Console();
             if(args.Length==1 && args[0]=="--self-test")return Tests.Run();
             if(args.Length>=1 && args[0]=="--doctor") {
                 int selected=0;

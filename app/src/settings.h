@@ -50,6 +50,9 @@ struct Settings {
 // (ApplicationData.Current.LocalFolder), which unpackaged tools can open too; the
 // first packaged run copies settings.ini from %LOCALAPPDATA%\AirWindows if it exists.
 std::wstring AppDataDir();
+// Marks this run read-only for settings (self-tests): suppresses first-run carry-over
+// and turns Settings::Save() into a no-op. Call before the first AppDataDir() call.
+void SetSettingsReadOnly(bool readOnly);
 // %LOCALAPPDATA%\AirWindows, the folder an unpackaged run uses. Not created here.
 std::wstring ClassicDataDir();
 // Writes the data folder, and what the first packaged run carried over, to the log.

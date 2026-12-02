@@ -223,6 +223,7 @@ struct VideoPipeline::Impl {
     bool resetRequested = false;
     bool resizePending = false;
     bool redrawPending = false;
+    bool recordCurrentRequested = false;
     int codecRequest = -1;  // 0 = H.264, 1 = H.265, -1 = none pending
     VideoStats stats;
     std::thread thread;
@@ -275,7 +276,7 @@ struct VideoPipeline::Impl {
     void Loop();
     void OpenDecoder(bool h265);
     void CloseDecoder();
-    void Decode(const Packet& pkt);
+    bool Decode(const Packet& pkt);
     bool UploadHardwareFrame(const AVFrame* f);
     bool UploadSoftwareFrame(const AVFrame* f);
     bool EnsureFrameTexture(UINT width, UINT height, DXGI_FORMAT format);
@@ -312,6 +313,7 @@ bool VideoPipeline::Start(HWND videoWindow, HWND notify, DecoderMode mode, bool 
     av_log_set_callback(FfmpegLog);
 
     if (!s.InitGraphics()) {
+        Stop();
         return false;
     }
     s.InitHardwareDecoding();
@@ -319,6 +321,7 @@ bool VideoPipeline::Start(HWND videoWindow, HWND notify, DecoderMode mode, bool 
     s.packet = av_packet_alloc();
     if (!s.frame || !s.packet) {
         LOGE("[VIDEO] out of memory allocating FFmpeg frame/packet");
+        Stop();
         return false;
     }
     s.thread = std::thread([&s] { s.Loop(); });
@@ -369,7 +372,7 @@ void VideoPipeline::Stop() {
     std::lock_guard<std::mutex> lock(s.mutex);
     s.queue.clear();
     s.queuedBytes = 0;
-    s.resetRequested = s.resizePending = s.redrawPending = false;
+    s.resetRequested = s.resizePending = s.redrawPending = s.recordCurrentRequested = false;
     s.codecRequest = -1;
     s.stats = VideoStats{};
 }
@@ -449,12 +452,12 @@ void VideoPipeline::SetRecorder(Recorder* recorder) {
 }
 
 void VideoPipeline::RecordCurrentPicture() {
-    Recorder* recorder = impl_->recorder.load();
-    AVFrame* current = recorder && recorder->Active() ? impl_->frames.CloneLatest() : nullptr;
-    if (current) {
-        PushToRecorder(*recorder, current);
-        av_frame_free(&current);
+    Impl& s = *impl_;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.recordCurrentRequested = true;
     }
+    s.wake.notify_all();
 }
 
 void VideoPipeline::SetVSync(bool vsync) {
@@ -701,12 +704,14 @@ void VideoPipeline::Impl::Loop() {
         bool doReset = false;
         bool doResize = false;
         bool doRedraw = false;
+        bool doRecordCurrent = false;
         bool skipRender = false;
         int codecChange = -1;
         {
             std::unique_lock<std::mutex> lock(mutex);
             wake.wait(lock, [this] {
-                return stop || resetRequested || resizePending || redrawPending || codecRequest >= 0 || !queue.empty();
+                return stop || resetRequested || resizePending || redrawPending || recordCurrentRequested ||
+                       codecRequest >= 0 || !queue.empty();
             });
             if (stop) {
                 break;
@@ -714,8 +719,9 @@ void VideoPipeline::Impl::Loop() {
             doReset = resetRequested;
             doResize = resizePending;
             doRedraw = redrawPending;
+            doRecordCurrent = recordCurrentRequested;
             codecChange = codecRequest;
-            resetRequested = resizePending = redrawPending = false;
+            resetRequested = resizePending = redrawPending = recordCurrentRequested = false;
             codecRequest = -1;
             if (!queue.empty()) {
                 pkt = std::move(queue.front());
@@ -740,35 +746,41 @@ void VideoPipeline::Impl::Loop() {
         if (doResize) {
             ResizeSwapChain();
         }
+        bool decodedFrame = false;
         if (havePacket) {
             const bool hadPicture = hasPicture;
             const int oldWidth = pictureWidth;
             const int oldHeight = pictureHeight;
-            bool shown = false;
             if (codec) {
                 const size_t bytes = pkt.data.size();
-                Decode(pkt);
-                shown = hasPicture;
-                if (shown && !skipRender) {
-                    Render();
-                }
-                UpdateStats(bytes, shown);
+                decodedFrame = Decode(pkt);
+                UpdateStats(bytes, decodedFrame);
             }
             if (hasPicture && (!hadPicture || oldWidth != pictureWidth || oldHeight != pictureHeight)) {
                 LOGI("[VIDEO] picture %dx%d %s (%s)", pictureWidth, pictureHeight, codecIsH265 ? "H.265" : "H.264",
                      usingHardware ? "D3D11" : "FFmpeg");
                 PostMessageW(notify, WM_APP_VIDEO_PICTURE, 1, MAKELPARAM(pictureWidth, pictureHeight));
             }
-        } else if (doResize || doRedraw || doReset) {
+        }
+        if (doRecordCurrent && !decodedFrame) {
+            if (Recorder* active = recorder.load(); active && active->Active()) {
+                AVFrame* current = frames.CloneLatest();
+                if (current) {
+                    PushToRecorder(*active, current);
+                    av_frame_free(&current);
+                }
+            }
+        }
+        if ((decodedFrame && !skipRender) || doResize || doRedraw || doReset) {
             Render();
         }
     }
 }
 
-void VideoPipeline::Impl::Decode(const Packet& pkt) {
+bool VideoPipeline::Impl::Decode(const Packet& pkt) {
     if (av_new_packet(packet, static_cast<int>(pkt.data.size())) < 0) {
         LOGE("[VIDEO] av_new_packet failed for %zu bytes", pkt.data.size());
-        return;
+        return false;
     }
     memcpy(packet->data, pkt.data.data(), pkt.data.size());
     packet->pts = static_cast<int64_t>(pkt.pts);
@@ -783,8 +795,9 @@ void VideoPipeline::Impl::Decode(const Packet& pkt) {
         }
         // A hardware decoder also fails like this once its device is gone.
         CheckDeviceLost(S_OK);
-        return;
+        return false;
     }
+    bool produced = false;
     for (;;) {
         result = avcodec_receive_frame(codec, frame);
         if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) {
@@ -799,6 +812,7 @@ void VideoPipeline::Impl::Decode(const Packet& pkt) {
         const bool ok = frame->format == AV_PIX_FMT_D3D11 ? UploadHardwareFrame(frame) : UploadSoftwareFrame(frame);
         if (ok) {
             hasPicture = true;
+            produced = true;
             if (Recorder* active = recorder.load(); active && active->Active()) {
                 PushToRecorder(*active, frame);
             }
@@ -814,6 +828,7 @@ void VideoPipeline::Impl::Decode(const Packet& pkt) {
         }
         av_frame_unref(frame);
     }
+    return produced;
 }
 
 bool VideoPipeline::Impl::EnsureFrameTexture(UINT width, UINT height, DXGI_FORMAT format) {
@@ -849,6 +864,7 @@ bool VideoPipeline::Impl::EnsureFrameTexture(UINT width, UINT height, DXGI_FORMA
     if (FAILED(hr)) {
         LOGE("[VIDEO][shader] CreateTexture2D (%ux%u format %d) failed hr=0x%08lX", width, height,
              static_cast<int>(format), hr);
+        CheckDeviceLost(hr);
         return false;
     }
     D3D11_SHADER_RESOURCE_VIEW_DESC viewDesc{};
@@ -859,6 +875,7 @@ bool VideoPipeline::Impl::EnsureFrameTexture(UINT width, UINT height, DXGI_FORMA
     if (FAILED(hr)) {
         LOGE("[VIDEO][shader] CreateShaderResourceView (Y) failed hr=0x%08lX", hr);
         frameTexture.Reset();
+        CheckDeviceLost(hr);
         return false;
     }
     viewDesc.Format = chromaFormat;
@@ -867,6 +884,7 @@ bool VideoPipeline::Impl::EnsureFrameTexture(UINT width, UINT height, DXGI_FORMA
         LOGE("[VIDEO][shader] CreateShaderResourceView (UV) failed hr=0x%08lX", hr);
         lumaView.Reset();
         frameTexture.Reset();
+        CheckDeviceLost(hr);
         return false;
     }
     frameTexWidth = width;
@@ -910,6 +928,9 @@ bool VideoPipeline::Impl::UploadHardwareFrame(const AVFrame* f) {
 
 // Software frames are planar; repack them as NV12 and upload.
 bool VideoPipeline::Impl::UploadSoftwareFrame(const AVFrame* f) {
+    if (f->width <= 0 || f->height <= 0) {
+        return false;
+    }
     const auto format = static_cast<AVPixelFormat>(f->format);
     const bool planar8 = format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P;
     const bool planar10 = format == AV_PIX_FMT_YUV420P10LE;
@@ -1015,11 +1036,13 @@ void VideoPipeline::Impl::Render() {
         HRESULT hr = swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
         if (FAILED(hr)) {
             LOGE("[VIDEO][shader] swapChain GetBuffer failed hr=0x%08lX", hr);
+            CheckDeviceLost(hr);
             return;
         }
         hr = device->CreateRenderTargetView(backBuffer.Get(), nullptr, &backBufferView);
         if (FAILED(hr)) {
             LOGE("[VIDEO][shader] CreateRenderTargetView failed hr=0x%08lX", hr);
+            CheckDeviceLost(hr);
             return;
         }
     }

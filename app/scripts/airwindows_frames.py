@@ -64,11 +64,15 @@ def package_family(pid: int) -> str | None:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         length = ctypes.c_uint32(0)
-        if kernel.GetPackageFamilyName(handle, ctypes.byref(length), None) != 122:  # ERROR_INSUFFICIENT_BUFFER
-            return None  # APPMODEL_ERROR_NO_PACKAGE: unpackaged
-        name = ctypes.create_unicode_buffer(length.value)
-        if kernel.GetPackageFamilyName(handle, ctypes.byref(length), name) != 0:
+        rc = kernel.GetPackageFamilyName(handle, ctypes.byref(length), None)
+        if rc == 15700:  # APPMODEL_ERROR_NO_PACKAGE: unpackaged
             return None
+        if rc != 122 or length.value == 0:  # ERROR_INSUFFICIENT_BUFFER
+            raise ctypes.WinError(rc)
+        name = ctypes.create_unicode_buffer(length.value)
+        rc = kernel.GetPackageFamilyName(handle, ctypes.byref(length), name)
+        if rc != 0:
+            raise ctypes.WinError(rc)
         return name.value
     finally:
         kernel.CloseHandle(handle)
@@ -103,7 +107,9 @@ class AirPlayReader:
         k.CreateEventW.argtypes = [w.LPVOID, w.BOOL, w.BOOL, w.LPCWSTR]
         k.CreateEventW.restype = w.HANDLE
         k.WaitNamedPipeW.argtypes = [w.LPCWSTR, w.DWORD]
+        k.WaitNamedPipeW.restype = w.BOOL
         k.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+        k.WaitForSingleObject.restype = w.DWORD
         k.CloseHandle.argtypes = [w.HANDLE]
         k.CancelIoEx.argtypes = [w.HANDLE, ctypes.POINTER(_Overlapped)]
         k.GetOverlappedResult.argtypes = [w.HANDLE, ctypes.POINTER(_Overlapped), ctypes.POINTER(w.DWORD), w.BOOL]
@@ -133,6 +139,9 @@ class AirPlayReader:
                     raise TimeoutError("PhonePort frame read timed out")
                 if not k.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(count), False):
                     raise ctypes.WinError(ctypes.get_last_error())
+            else:
+                if not k.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(count), False):
+                    raise ctypes.WinError(ctypes.get_last_error())
             return count.value
         finally:
             k.CloseHandle(ov.event)
@@ -150,16 +159,33 @@ class AirPlayReader:
         return bytes(result)
 
     def grab(self, *, timeout=3.0):
+        if timeout <= 0:
+            raise ValueError("timeout must be positive")
         k = self.kernel
         deadline = time.monotonic() + timeout
         pipe = rf"\\.\pipe\AirWindows.Frames.{self.pid}"
-        handle = k.CreateFileW(pipe, 0xC0000000, 0, None, 3, 0x40000000, None)
-        if handle == ctypes.c_void_p(-1).value:
-            error = ctypes.get_last_error()
-            if error == 231 and k.WaitNamedPipeW(pipe, int(timeout * 1000)):
-                handle = k.CreateFileW(pipe, 0xC0000000, 0, None, 3, 0x40000000, None)
-            if handle == ctypes.c_void_p(-1).value:
-                raise OSError("PhonePort frame pipe unavailable; start this receiver with --frames")
+        invalid = ctypes.c_void_p(-1).value
+        handle = invalid
+        last_error = 0
+        while True:
+            handle = k.CreateFileW(pipe, 0xC0000000, 0, None, 3, 0x40000000, None)
+            if handle != invalid:
+                break
+            last_error = ctypes.get_last_error()
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                break
+            if last_error == 231:  # ERROR_PIPE_BUSY
+                k.WaitNamedPipeW(pipe, min(remaining_ms, 250))
+                continue
+            if last_error == 2:  # ERROR_FILE_NOT_FOUND
+                time.sleep(min(0.05, remaining_ms / 1000.0))
+                continue
+            break
+        if handle == invalid:
+            raise OSError(
+                f"PhonePort frame pipe unavailable (Win32 error {last_error}); start this receiver with --frames"
+            )
         try:
             server_pid = w.ULONG()
             if not k.GetNamedPipeServerProcessId(handle, ctypes.byref(server_pid)) or server_pid.value != self.pid:
@@ -188,8 +214,12 @@ class AirPlayReader:
             k.CloseHandle(handle)
 
     def save(self, destination: Path):
+        destination = Path(destination)
+        if destination.suffix.lower() == ".json":
+            raise ValueError("Image destination must not end in .json")
+        sidecar = destination.with_suffix(".json") if destination.suffix else destination.with_name(destination.name + ".json")
         image, meta = self.grab()
         destination.parent.mkdir(parents=True, exist_ok=True)
         image.save(destination, format="PNG")
-        destination.with_suffix(".json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        sidecar.write_text(json.dumps(meta, indent=2), encoding="utf-8")
         return meta

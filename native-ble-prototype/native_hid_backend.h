@@ -34,7 +34,7 @@ public:
     void KeepPublishedWhileBound(bool keep); // GUI connected mode; CLI defaults false
     void SetActionGuard(std::function<bool()> guard); // checks queued action lease before each send
     void CancelInput();               // thread safe; no Bluetooth calls or waits
-    void PressKey(unsigned char usage, unsigned char modifiers = 0); // one key or shortcut (key_strokes.h), then release
+    void PressKey(unsigned char usage, unsigned char modifiers = 0, bool releaseAll = true); // one key or shortcut (key_strokes.h), then release
     void Move(int dx, int dy);
     void Point(int x, int y);          // absolute 0..32767; report3, no button press
     void Tap(int x, int y);            // atomic absolute position, relative press/release

@@ -16,6 +16,7 @@ struct GuideState {
     std::wstring mirrorDevice;         // name the mirroring device reports
     bool pairingOpen = false;          // the PC is visible in the phone's Bluetooth list
     std::vector<std::wstring> phones;  // paired phones that can be chosen
+    std::wstring boundPhone;           // display name of the selected phone, if any
     bool chosen = false;               // one of them is selected
     bool ready = false;                // and it is the phone being mirrored
     bool controlled = false;           // the user has clicked or typed on the phone

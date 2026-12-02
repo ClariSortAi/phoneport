@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 
 #include <cstring>
+#include <filesystem>
 
 #include "log.h"
 
@@ -24,12 +25,18 @@ std::wstring Folder(REFKNOWNFOLDERID known, const std::wstring& overrideDirector
         folder = std::wstring(base) + L"\\PhonePort";
         CoTaskMemFree(base);
     }
-    const int result = SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr);
-    if (result != ERROR_SUCCESS && result != ERROR_ALREADY_EXISTS && result != ERROR_FILE_EXISTS) {
-        LOGE("[CAPTURE] could not create %ls (error %d)", folder.c_str(), result);
+    std::error_code ec;
+    const std::filesystem::path resolved = std::filesystem::absolute(std::filesystem::path(folder), ec);
+    if (ec) {
+        LOGE("[CAPTURE] invalid capture path %ls (error %d)", folder.c_str(), ec.value());
         return {};
     }
-    return folder;
+    std::filesystem::create_directories(resolved, ec);
+    if (ec) {
+        LOGE("[CAPTURE] could not create %ls (error %d)", resolved.c_str(), ec.value());
+        return {};
+    }
+    return resolved.wstring();
 }
 
 std::wstring Describe(const wchar_t* step, HRESULT hr) {
@@ -59,13 +66,21 @@ std::wstring TimestampName() {
 
 std::wstring FreePath(const std::wstring& folder, const std::wstring& name, const wchar_t* extension) {
     std::wstring path = folder + L"\\" + name + extension;
-    for (int n = 2; n < 1000 && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; ++n) {
+    for (int n = 2; n <= 1000; ++n) {
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND) {
+            return path;
+        }
+        if (n == 1000) return {};
         path = folder + L"\\" + name + L" (" + std::to_wstring(n) + L")" + extension;
     }
-    return path;
+    return {};
 }
 
 bool SavePng(const std::wstring& path, const std::vector<uint8_t>& rgb, int width, int height, std::wstring& error) {
+    if (path.empty()) {
+        error = L"No free filename is available in the screenshots folder.";
+        return false;
+    }
     if (width <= 0 || height <= 0 || rgb.size() < static_cast<size_t>(width) * height * 3) {
         error = L"The picture is empty.";
         return false;
@@ -88,10 +103,11 @@ bool SavePng(const std::wstring& path, const std::vector<uint8_t>& rgb, int widt
     ComPtr<IWICBitmapEncoder> encoder;
     ComPtr<IWICBitmapFrameEncode> frame;
     WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
+    bool fileCreated = false;
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
     const wchar_t* step = L"Starting the image encoder";
     if (SUCCEEDED(hr)) { step = L"Creating the file"; hr = factory->CreateStream(&stream); }
-    if (SUCCEEDED(hr)) { hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE); }
+    if (SUCCEEDED(hr)) { hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE); fileCreated = SUCCEEDED(hr); }
     if (SUCCEEDED(hr)) { step = L"Opening the PNG encoder"; hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder); }
     if (SUCCEEDED(hr)) { hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache); }
     if (SUCCEEDED(hr)) { hr = encoder->CreateNewFrame(&frame, nullptr); }
@@ -107,8 +123,8 @@ bool SavePng(const std::wstring& path, const std::vector<uint8_t>& rgb, int widt
         frame.Reset();
         encoder.Reset();
         stream.Reset();
-        // Do not leave a partial file where a screenshot was expected.
-        if (!DeleteFileW(path.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+        // Do not leave a partial file that this call created, and never delete a pre-existing file.
+        if (fileCreated && !DeleteFileW(path.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
             LOGW("[CAPTURE] could not remove the partial file %ls (error %lu)", path.c_str(), GetLastError());
         }
         return false;

@@ -3,6 +3,8 @@
 // The warning built on it is stated as fact only when the firewall says so.
 #pragma once
 
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -60,5 +62,24 @@ Result Read(const std::wstring& executable, const std::wstring& packageSid, bool
 // With fewer networks than the case needs, Wi-Fi and Ethernet ones are made up.
 bool ValidSelfTest(const std::wstring& value);
 Result Simulate(Result real, const std::wstring& value);
+
+// Runs Read() on a background worker thread so NLM and Windows Firewall rule
+// enumeration never stall the UI thread.
+class Monitor {
+public:
+    Monitor();
+    ~Monitor();
+    Monitor(const Monitor&) = delete;
+    Monitor& operator=(const Monitor&) = delete;
+
+    void Start(std::wstring executable, std::wstring packageSid, std::function<void()> onResult);
+    void Trigger(bool readFirewall);
+    std::optional<Result> Take();
+    void Stop();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 }  // namespace network_check

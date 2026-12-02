@@ -25,7 +25,7 @@ namespace package_info {
 
 bool HasIdentity() {
     UINT32 length = 0;
-    return GetCurrentPackageFamilyName(&length, nullptr) != APPMODEL_ERROR_NO_PACKAGE;
+    return GetCurrentPackageFamilyName(&length, nullptr) == ERROR_INSUFFICIENT_BUFFER;
 }
 
 std::wstring FamilyName() {
@@ -92,7 +92,15 @@ std::wstring LocalFolder(std::wstring& error) {
             path.clear();
         } catch (const std::exception& failure) {
             const std::string what = failure.what();
-            error = L"ApplicationData.LocalFolder failed (" + std::wstring(what.begin(), what.end()) + L")";
+            std::wstring wide;
+            if (!what.empty()) {
+                const int needed = MultiByteToWideChar(CP_UTF8, 0, what.data(), static_cast<int>(what.size()), nullptr, 0);
+                if (needed > 0) {
+                    wide.resize(static_cast<size_t>(needed));
+                    MultiByteToWideChar(CP_UTF8, 0, what.data(), static_cast<int>(what.size()), wide.data(), needed);
+                }
+            }
+            error = L"ApplicationData.LocalFolder failed (" + wide + L")";
             path.clear();
         }
         winrt::uninit_apartment();

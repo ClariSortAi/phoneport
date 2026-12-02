@@ -12,6 +12,8 @@ def main():
     parser.add_argument("--data-folder", action="store_true",
                         help="print the receiver's data folder (settings.ini, debug.txt, crashes) and exit")
     args = parser.parse_args()
+    if args.pid <= 0:
+        parser.error("--pid must be a positive integer")
     if args.data_folder:
         try:
             print(json.dumps({"pid": args.pid, "data_folder": str(receiver_data_folder(args.pid))}))

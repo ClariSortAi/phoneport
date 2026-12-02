@@ -37,7 +37,7 @@ target_compile_definitions(${APP_TARGET} PRIVATE
 target_compile_options(${APP_TARGET} PRIVATE /W4 /permissive- /utf-8 /wd5105)
 target_link_libraries(${APP_TARGET} PRIVATE
   uxplay_core ffmpeg
-  d3d11 dxgi dxguid d3dcompiler ole32 oleaut32 userenv avrt user32 gdi32 shell32 comctl32 iphlpapi ws2_32 advapi32 dbghelp
+  d3d11 dxgi dxguid d3dcompiler ole32 oleaut32 userenv avrt user32 gdi32 shell32 comctl32 iphlpapi ws2_32 advapi32 dbghelp normaliz
   gdiplus dwmapi windowscodecs mfplat mfreadwrite mfuuid propsys delayimp windowsapp)
 # Windows N editions have no Media Foundation until the Media Feature Pack is
 # installed. Loading it on first use lets the receiver start there; recording

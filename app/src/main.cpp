@@ -15,6 +15,8 @@
 #include <atomic>
 #include <cmath>
 #include <ctime>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -81,16 +83,18 @@ constexpr DWORD kCursorHideMs = 3000;
 constexpr DWORD kToastMs = 5000;
 constexpr DWORD kRateNudgeMs = 15000;  // the one-time line pointing to Help > Rate PhonePort…
 constexpr wchar_t kRateNudgeText[] = L"Ratings help others find PhonePort: Menu › Help › Rate PhonePort…";
-constexpr UINT WM_APP_RECORDER = WM_APP + 20;  // lParam: RecorderNotice* (receiver deletes)
+constexpr UINT WM_APP_RECORDER = WM_APP + 20;  // recorder notices wait in app.recorderNotices (lParam unused)
 constexpr UINT WM_APP_LICENSE = WM_APP + 21;  // the Store license layer queued events; see StoreLicense::Take
 constexpr UINT_PTR kLicenseWaitTimer = 7;      // no Store answer in time: start as fully licensed
 constexpr UINT kLicenseWaitMs = 20000;
 constexpr UINT_PTR kLicenseTickTimer = 9;      // recounts trial days; asks the Store once the trial's date passes
 constexpr UINT kLicenseTickMs = 60000;
 constexpr UINT WM_APP_ADAPTER = WM_APP + 22;   // wParam: bluetooth_check::Adapter, from the launch check
-// iosctl's Home and keyboard shortcuts, posted to the video window (from 1.0.3). wParam 0 asks
-// whether this receiver takes them and returns kIosctlInputReply (an older receiver returns 0);
-// 1 is Home; 2 is one key press with lParam = HID usage | modifiers << 8 (key_strokes.h).
+constexpr UINT WM_APP_NETWORK = WM_APP + 23;   // background network_check::Monitor posted a result
+// iosctl's Home, keyboard shortcuts, and control text, posted to the video window (from 1.0.3).
+// wParam 0 asks whether this receiver takes them and returns kIosctlInputReply (an older receiver
+// returns 0); 1 is Home; 2 is one key press with lParam = HID usage | modifiers << 8 (key_strokes.h);
+// 3 (from 1.0.4) is one Unicode codepoint submitted as ControlKind::Text (e.g. '\n', '\t').
 constexpr UINT WM_APP_IOSCTL_INPUT = WM_APP + 40;
 constexpr LRESULT kIosctlInputReply = 0x50503031;  // "PP01"
 constexpr UINT_PTR kAdapterTimer = 8;          // starts the launch check once the window is up
@@ -136,6 +140,11 @@ private:
     std::atomic<int> geometryWidth_{0},geometryHeight_{0};
 };
 
+struct RecorderNoticeQueue {
+    std::mutex mutex;
+    std::vector<RecorderNotice> items;
+};
+
 struct App {
     HINSTANCE instance = nullptr;
     HWND window = nullptr;
@@ -144,6 +153,8 @@ struct App {
 
     Settings settings;
     Recorder recorder;  // declared before the pipelines that feed it, so it outlives them
+    std::shared_ptr<RecorderNoticeQueue> recorderNotices = std::make_shared<RecorderNoticeQueue>();
+    std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
     VideoPipeline video;
     AudioPipeline audio;
     NativeControl control;
@@ -239,6 +250,7 @@ struct App {
     bool selfTestBluetoothGiven = false;
     std::wstring selfTestBluetooth;  // --selftest-bluetooth <none|no-peripheral|ready>
     // Windows network types of the networks AirPlay can use, read every few seconds.
+    network_check::Monitor networkMonitor;
     network_check::Result network;      // as shown (a self-test can simulate it)
     network_check::Result networkRead;  // as Windows last reported it
     ULONGLONG networkReadAt = 0;
@@ -592,6 +604,10 @@ int GuideWidth(const App& app) {
     return app.guideOpen && !app.fullscreen ? Guide::Width(app.window) : 0;
 }
 
+int ClampSafe(int value, int lo, int hi) {
+    return std::clamp(value, lo, std::max(lo, hi));
+}
+
 // Fit the picture and the bars around it within this monitor; retain side bars
 // if the button row's minimum width is wider than a portrait image at maximum height.
 void FitWindowToVideo(App& app) {
@@ -618,8 +634,8 @@ void FitWindowToVideo(App& app) {
     if(!fitted)return;
     const int width=fitted->first+guide,height=fitted->second;
     RECT current{};GetWindowRect(app.window,&current);
-    const int left=std::clamp(current.left,monitor.rcWork.left,monitor.rcWork.right-width-chromeWidth);
-    const int top=std::clamp(current.top,monitor.rcWork.top,monitor.rcWork.bottom-height-chromeHeight);
+    const int left=ClampSafe(current.left,monitor.rcWork.left,monitor.rcWork.right-width-chromeWidth);
+    const int top=ClampSafe(current.top,monitor.rcWork.top,monitor.rcWork.bottom-height-chromeHeight);
     LOGI("[FIT] resize -> %dx%d client for %dx%d content", width, height, app.pictureWidth, app.pictureHeight);
     SetWindowPos(app.window, nullptr, left, top, width + chromeWidth, height + chromeHeight,
                  SWP_NOZORDER | SWP_NOACTIVATE);
@@ -972,13 +988,18 @@ UnlockLayout LayoutUnlock(App& app, HDC dc, const UnlockFonts& fonts, const RECT
         return static_cast<int>(rect.bottom);
     };
     const int buttonHeight = Scale(window, 36);
-    const int buyWidth = std::max(Scale(window, 200), ui::ButtonWidth(app.controlBuy, ui::ButtonLook{}, app.uiBold) + Scale(window, 32));
+    const int buyWidth = app.licensing.canBuy && app.controlBuy
+                             ? std::max(Scale(window, 200),
+                                        ui::ButtonWidth(app.controlBuy, ui::ButtonLook{}, app.uiBold) + Scale(window, 32))
+                             : 0;
 
     const int iconSize = Scale(window, 64);
     const bool showIcon = idle.bottom - idle.top > Scale(window, 470);
     int total = showIcon ? iconSize + Scale(window, 18) : 0;
     for (const Part& part : above) total += measure(part) + part.gapAfter;
-    total += buttonHeight + Scale(window, 22);
+    if (app.licensing.canBuy) {
+        total += buttonHeight + Scale(window, 22);
+    }
     for (const Part& part : below) total += measure(part) + part.gapAfter;
 
     int y = idle.top + std::max<int>(Scale(window, 24), (idle.bottom - idle.top - total) / 2 - Scale(window, 12));
@@ -992,9 +1013,11 @@ UnlockLayout LayoutUnlock(App& app, HDC dc, const UnlockFonts& fonts, const RECT
         y += height + part.gapAfter;
     };
     for (const Part& part : above) place(part);
-    const int buyLeft = (idle.left + idle.right - buyWidth) / 2;
-    layout.buy = RECT{buyLeft, y, buyLeft + buyWidth, y + buttonHeight};
-    y += buttonHeight + Scale(window, 22);
+    if (app.licensing.canBuy) {
+        const int buyLeft = (idle.left + idle.right - buyWidth) / 2;
+        layout.buy = RECT{buyLeft, y, buyLeft + buyWidth, y + buttonHeight};
+        y += buttonHeight + Scale(window, 22);
+    }
     for (const Part& part : below) place(part);
     return layout;
 }
@@ -1238,10 +1261,14 @@ bool ReadWholeFile(const std::wstring& path, std::vector<uint8_t>& bytes) {
         return false;
     }
     LARGE_INTEGER size{};
-    GetFileSizeEx(file, &size);
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > MAXDWORD) {
+        LOGE("[SELFTEST] invalid file size for %ls (error %lu)", path.c_str(), GetLastError());
+        CloseHandle(file);
+        return false;
+    }
     bytes.resize(static_cast<size_t>(size.QuadPart));
     DWORD read = 0;
-    const BOOL ok = ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr);
+    const BOOL ok = bytes.empty() ? TRUE : ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr);
     CloseHandle(file);
     if (!ok || read != bytes.size()) {
         LOGE("[SELFTEST] short read on %ls", path.c_str());
@@ -1425,6 +1452,7 @@ void StopService(App& app) {
 }
 
 void RelayoutWindow(App& app);
+void SetGuideOpen(App& app, bool open);
 GuideState MakeGuideState(const App& app);
 
 int64_t UnixNow() {
@@ -1508,7 +1536,9 @@ void ApplyLicense(App& app, const store_license::State& state, bool thank) {
     if (thank) {
         Toast(app, L"Thank you for buying PhonePort. It is unlocked.");
     }
-    if (app.guideOpen) {
+    if (Locked(app) && app.guideOpen) {
+        SetGuideOpen(app, false);
+    } else if (app.guideOpen) {
         app.guide.Update(MakeGuideState(app));
     }
     RelayoutWindow(app);  // the unlock panel and its button come and go
@@ -1662,22 +1692,13 @@ void RateApp(App& app) {
     }
 }
 
-// The nudge's saved state. A self-test never writes it: it may start from --selftest-rating.
-void SaveRateNudge(App& app) {
-    if (SelfTesting(app)) {
-        LOGI("[RATING] self-test: sessions=%d shown=%d not saved", app.rateNudge.sessions, app.rateNudge.shown ? 1 : 0);
-        return;
-    }
-    app.settings.rateControlSessions = app.rateNudge.sessions;
-    app.settings.rateNudgeShown = app.rateNudge.shown;
-    app.settings.Save();
-}
-
 void Shutdown(App& app) {
     if (app.shutDown) {
         return;
     }
     app.shutDown = true;
+    app.alive->store(false);
+    app.networkMonitor.Stop();
     app.licensing.store.Stop();  // its thread posts to the window, so it goes while the window exists
     app.control.Shutdown();
     app.selfTestStop = true;
@@ -1766,13 +1787,18 @@ void StartRecording(App& app) {
         return;
     }
     const HWND window = app.window;
+    const auto notices = app.recorderNotices;
+    const auto alive = app.alive;
     // The file gets the frame rate offered to the phone, so each picture it sends has a frame of its own.
     const int fps = app.settings.maxFps;
-    const bool started = app.recorder.Start(folder, capture::TimestampName(), fps, [window](const RecorderNotice& notice) {
+    const bool started = app.recorder.Start(folder, capture::TimestampName(), fps, [window, notices, alive](const RecorderNotice& notice) {
         // Runs on the recorder's thread; the window thread owns the interface.
-        auto* copy = new RecorderNotice(notice);
-        if (!PostMessageW(window, WM_APP_RECORDER, 0, reinterpret_cast<LPARAM>(copy))) {
-            delete copy;
+        {
+            std::lock_guard<std::mutex> lock(notices->mutex);
+            notices->items.push_back(notice);
+        }
+        if (alive->load()) {
+            PostMessageW(window, WM_APP_RECORDER, 0, 0);
         }
     });
     if (!started) {
@@ -1990,7 +2016,11 @@ GuideState MakeGuideState(const App& app) {
     guide.mirrorDevice = Utf8ToWide(app.client.name);
     guide.pairingOpen = state.published && app.controlPeers.empty();
     for (const auto& peer : app.controlPeers) {
-        guide.phones.push_back(PhoneName(app, peer));
+        const std::wstring label = PhoneName(app, peer);
+        if (peer.token == state.bound) {
+            guide.boundPhone = label;
+        }
+        guide.phones.push_back(label);
     }
     guide.chosen = !state.bound.empty();
     guide.ready = state.ready;
@@ -2116,8 +2146,8 @@ void RelayoutWindow(App& app) {
 
 void UpdateControlUi(App& app);
 
-// Reads the Windows network type of the networks AirPlay can use, and follows changes:
-// a network the user sets to Private in Settings clears the warning within a few seconds.
+// Schedules a background read of Windows network types and firewall rules so COM/NLM
+// and firewall rule enumeration never stall the UI thread.
 void RefreshNetwork(App& app, bool readFirewall) {
     const ULONGLONG tick = GetTickCount64();
     app.networkReadAt = tick;
@@ -2125,19 +2155,10 @@ void RefreshNetwork(App& app, bool readFirewall) {
     if (readFirewall) {
         app.firewallReadAt = tick;
     }
-    network_check::Result now = network_check::Read(app.executable, app.packageSid, readFirewall, app.networkRead);
-    // A new network or a new type: read the firewall for it now rather than reuse the last answer.
-    const auto sameNetworks = [](const network_check::Result& a, const network_check::Result& b) {
-        if (a.networks.size() != b.networks.size()) return false;
-        for (size_t i = 0; i < a.networks.size(); ++i) {
-            if (a.networks[i].name != b.networks[i].name || a.networks[i].category != b.networks[i].category) return false;
-        }
-        return true;
-    };
-    if (!readFirewall && !sameNetworks(now, app.networkRead)) {
-        app.firewallReadAt = tick;
-        now = network_check::Read(app.executable, app.packageSid, true, app.networkRead);
-    }
+    app.networkMonitor.Trigger(readFirewall);
+}
+
+void ApplyNetworkResult(App& app, network_check::Result now) {
     app.networkRead = now;
     if (app.selfTestNetworkGiven && network_check::ValidSelfTest(app.selfTestNetwork)) {
         now = network_check::Simulate(now, app.selfTestNetwork);
@@ -2173,10 +2194,14 @@ void CheckAdapter(App& app) {
         return;  // self-tests do not ask the adapter unless told what it says
     }
     const HWND window = app.window;
-    // Detached: it touches nothing but the window handle, and a Bluetooth stack that
-    // never answers must not hold up closing PhonePort.
-    std::thread([window] {
+    const auto alive = app.alive;
+    // Detached: it touches nothing but the window handle and shutdown flag, and a Bluetooth
+    // stack that never answers must not hold up closing PhonePort.
+    std::thread([window, alive] {
         const bluetooth_check::Adapter result = bluetooth_check::Probe();
+        if (!alive->load()) {
+            return;
+        }
         if (!PostMessageW(window, WM_APP_ADAPTER, static_cast<WPARAM>(result), 0)) {
             LOGW("[BT] adapter check result could not reach the window (error %lu)", GetLastError());
         }
@@ -2215,13 +2240,13 @@ void SetGuideOpen(App& app, bool open) {
         const int workHeight = monitor.rcWork.bottom - monitor.rcWork.top;
         const int panel = Guide::Width(app.window);
         int width = bounds.right - bounds.left + (open ? panel : -panel);
-        int height = bounds.bottom - bounds.top;
+        int height = std::min<int>(bounds.bottom - bounds.top, workHeight);
         if (open) {
             height = std::max(height, std::min(workHeight, Scale(app.window, 680)));
         }
-        width = std::clamp(width, Scale(app.window, kMinClientWidth), workWidth);
-        const int left = std::clamp<int>(bounds.left, monitor.rcWork.left, monitor.rcWork.right - width);
-        const int top = std::clamp<int>(bounds.top, monitor.rcWork.top, monitor.rcWork.bottom - height);
+        width = ClampSafe(width, Scale(app.window, kMinClientWidth), workWidth);
+        const int left = ClampSafe(bounds.left, monitor.rcWork.left, monitor.rcWork.right - width);
+        const int top = ClampSafe(bounds.top, monitor.rcWork.top, monitor.rcWork.bottom - height);
         SetWindowPos(app.window, nullptr, left, top, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
     }
     if (open) {
@@ -2513,19 +2538,26 @@ void UpdateControlUi(App& app) {
     if(!state.focused)app.wheel.Reset();
     app.video.Frames().SetControlState(state.ready,state.busy,state.focused,state.bound,state.sender);
     if(!state.focused && app.controlDragging){app.controlDragging=false;if(GetCapture()==app.videoWindow)ReleaseCapture();}
+    bool saveSettings = false;
     if(state.ready && (state.bound!=app.settings.controlPhone || state.sender!=app.settings.controlSender)){
-        app.settings.controlPhone=state.bound;app.settings.controlSender=state.sender;app.settings.Save();
+        app.settings.controlPhone=state.bound;app.settings.controlSender=state.sender;saveSettings=true;
     }
     // Every phone chosen so far, so a mirror from any of them finds its phone again.
-    if(state.pairs!=app.settings.controlPairs){app.settings.controlPairs=state.pairs;app.settings.Save();}
+    if(state.pairs!=app.settings.controlPairs){app.settings.controlPairs=state.pairs;saveSettings=true;}
     if(state.focused){
         app.lastFocusedTick=GetTickCount64();
-        if(!app.settings.setupControlled){app.settings.setupControlled=true;app.settings.Save();}
+        if(!app.settings.setupControlled){app.settings.setupControlled=true;saveSettings=true;}
     }
     // A mirror session in which the phone had the keyboard and mouse counts toward the rating line.
     if(app.rateNudge.Observe(app.mirrorRunning,state.focused)){
         LOGI("[RATING] mirror session %d of %d with Bluetooth control",app.rateNudge.sessions,rating::kSessionsBeforeNudge);
-        SaveRateNudge(app);
+        if (SelfTesting(app)) {
+            LOGI("[RATING] self-test: sessions=%d shown=%d not saved", app.rateNudge.sessions, app.rateNudge.shown ? 1 : 0);
+        } else {
+            app.settings.rateControlSessions = app.rateNudge.sessions;
+            app.settings.rateNudgeShown = app.rateNudge.shown;
+            saveSettings = true;
+        }
     }
     bool peersChanged=state.peers.size()!=app.controlPeers.size();
     if(!peersChanged)for(size_t i=0;i<state.peers.size();++i)if(state.peers[i].token!=app.controlPeers[i].token || state.peers[i].name!=app.controlPeers[i].name ||
@@ -2550,7 +2582,16 @@ void UpdateControlUi(App& app) {
     if(app.rateNudgeUntil==0 && app.rateNudge.Due(RateOffered(app),app.licensing.state,quiet)){
         app.rateNudge.shown=true;app.rateNudgeUntil=now+kRateNudgeMs;
         LOGI("[RATING] showing the one-time line pointing to Help > Rate PhonePort");
-        SaveRateNudge(app);
+        if (SelfTesting(app)) {
+            LOGI("[RATING] self-test: sessions=%d shown=%d not saved", app.rateNudge.sessions, app.rateNudge.shown ? 1 : 0);
+        } else {
+            app.settings.rateControlSessions = app.rateNudge.sessions;
+            app.settings.rateNudgeShown = app.rateNudge.shown;
+            saveSettings = true;
+        }
+    }
+    if (saveSettings) {
+        app.settings.Save();
     }
     const bool nudge=now<app.rateNudgeUntil;
     const std::wstring text=toast ? app.toast : !locked.empty() ? locked : state.focused ? L"Controlling iPhone - click elsewhere to return"
@@ -2610,9 +2651,29 @@ void UpdateControlUi(App& app) {
     if(app.guideOpen)app.guide.Update(MakeGuideState(app));
 }
 
+std::wstring NormalizeNfc(const std::wstring& input) {
+    if (input.empty()) {
+        return input;
+    }
+    int needed = NormalizeString(NormalizationC, input.c_str(), static_cast<int>(input.size()), nullptr, 0);
+    if (needed <= 0) {
+        return input;
+    }
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    const int written = NormalizeString(NormalizationC, input.c_str(), static_cast<int>(input.size()), out.data(), needed);
+    if (written <= 0) {
+        return input;
+    }
+    out.resize(static_cast<size_t>(written));
+    return out;
+}
+
 void PasteToPhone(HWND window,App& app){
-    if(GetFocus()!=window || !app.control.State().focused)return;
-    if(!OpenClipboard(window)){app.control.RejectInput("Paste unavailable: clipboard is busy. Click the mirror to retry.");return;}
+    if(GetFocus()!=window || !app.control.State().focused){
+        app.control.NoteIgnored(ControlKind::Text);
+        return;
+    }
+    if(!OpenClipboard(window)){app.control.NotifyInputError("Paste unavailable: clipboard is busy.");return;}
     std::wstring text;
     bool valid=false;
     if(IsClipboardFormatAvailable(CF_UNICODETEXT)){
@@ -2628,10 +2689,10 @@ void PasteToPhone(HWND window,App& app){
         }
     }
     CloseClipboard();
-    if(!valid){app.control.RejectInput("Paste not sent: the clipboard holds no text, or too much of it.");return;}
-    const auto typed=TypableText(text);
-    if(typed.tooLong){app.control.RejectInput("Paste not sent: it has more than 4,096 characters.");return;}
-    if(!typed.Ok()){app.control.RejectInput(keys::RefusalMessage(typed.refused));return;}
+    if(!valid){app.control.NotifyInputError("Paste not sent: the clipboard holds no text, or too much of it.");return;}
+    const auto typed=TypableText(NormalizeNfc(text));
+    if(typed.tooLong){app.control.NotifyInputError("Paste not sent: it has more than 4,096 characters.");return;}
+    if(!typed.Ok()){app.control.NotifyInputError(keys::RefusalMessage(typed.refused));return;}
     app.control.SubmitText(typed.text);
 }
 
@@ -2640,6 +2701,7 @@ LRESULT CALLBACK VideoWindowProc(HWND window, UINT message, WPARAM wParam, LPARA
         if(message==WM_SETFOCUS)g_app->control.Focus(true);
         if(message==WM_KILLFOCUS || message==WM_CANCELMODE || (message==WM_CAPTURECHANGED && g_app->controlDragging)){
             g_app->wheel.Reset();
+            if(message!=WM_CAPTURECHANGED)g_app->pendingSurrogate=0;
             g_app->controlDragging=false;if(GetCapture()==window)ReleaseCapture();g_app->control.Focus(false);
         }
         if(message==WM_RBUTTONDOWN || message==WM_RBUTTONDBLCLK || message==WM_RBUTTONUP){
@@ -2683,6 +2745,7 @@ LRESULT CALLBACK VideoWindowProc(HWND window, UINT message, WPARAM wParam, LPARA
                     if(point){SetFocus(window);g_app->control.Focus(true);
                         if(g_app->control.State().focused){g_app->controlDragging=true;SetCapture(window);g_app->control.Submit(ControlKind::Down,point->first,point->second);}
                         else g_app->control.NoteIgnored(ControlKind::Down);}
+                    else if(message==WM_LBUTTONDBLCLK){ToggleFullscreen(*g_app);return 0;}
                     // Far out in a bar: not a target. Control stays on; clicking another app returns to Windows.
                 } else if(message==WM_LBUTTONUP){
                     if(g_app->controlDragging)g_app->control.Submit(ControlKind::Up,point?point->first:-1,point?point->second:-1);
@@ -2714,13 +2777,15 @@ LRESULT CALLBACK VideoWindowProc(HWND window, UINT message, WPARAM wParam, LPARA
             g_app->pendingSurrogate=0;
             // Enter, Tab, Backspace and Escape went at key down; their characters are not text.
             if(unit<32 || unit==127)return 0;
+            if(!g_app->control.State().focused){g_app->control.NoteIgnored(ControlKind::Text);return 0;}
             const auto typed=TypableText(typedChar,1);
             if(typed.Ok())g_app->control.SubmitText(typed.text);
-            else g_app->control.RejectInput(keys::RefusalMessage(typed.refused));
+            else g_app->control.NotifyInputError(keys::RefusalMessage(typed.refused));
             return 0;
         }
         if(message==WM_APP_IOSCTL_INPUT){
             if(wParam==0)return kIosctlInputReply;
+            if(wParam==3 && lParam==0)return kIosctlInputReply;
             // iosctl gives this window the focus first, which turns phone control on.
             if(GetFocus()!=window)return 0;
             g_app->wheel.Reset();
@@ -2732,6 +2797,17 @@ LRESULT CALLBACK VideoWindowProc(HWND window, UINT message, WPARAM wParam, LPARA
             } else if(wParam==2){
                 g_app->control.Submit(ControlKind::Key,0,0,static_cast<unsigned char>(lParam&0xFF),
                                       static_cast<unsigned char>((lParam>>8)&keys::kModifierMask));
+            } else if(wParam==3){
+                const char32_t cp = static_cast<char32_t>(lParam);
+                if(cp==0 || cp>0x10FFFF || (cp>=0xD800 && cp<=0xDFFF))return 0;
+                std::wstring text;
+                if(cp<=0xFFFF)text.push_back(static_cast<wchar_t>(cp));
+                else{const char32_t v=cp-0x10000;text.push_back(static_cast<wchar_t>(0xD800+(v>>10)));text.push_back(static_cast<wchar_t>(0xDC00+(v&0x3FF)));}
+                if(!g_app->control.State().focused){g_app->control.NoteIgnored(ControlKind::Text);return 1;}
+                const auto typed=TypableText(text,1);
+                if(typed.Ok())g_app->control.SubmitText(typed.text);
+                else g_app->control.NotifyInputError(keys::RefusalMessage(typed.refused));
+                return 1;
             }
             return 0;
         }
@@ -2821,6 +2897,9 @@ LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
                      suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
         // Fonts are sized for one DPI; rebuild them and lay everything out again.
         RebuildFonts(*app);
+        if (app->controlHelp) {
+            SendMessageW(app->controlHelp, TTM_SETMAXTIPWIDTH, 0, Scale(window, 380));
+        }
         RelayoutWindow(*app);
         return 0;
     }
@@ -2845,7 +2924,7 @@ LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
     case WM_ERASEBKGND:
         return 1;
     case WM_ACTIVATEAPP:
-        if(!wParam){app->controlDragging=false;if(GetCapture()==app->videoWindow)ReleaseCapture();app->control.Focus(false);}
+        if(!wParam){app->pendingSurrogate=0;app->controlDragging=false;if(GetCapture()==app->videoWindow)ReleaseCapture();app->control.Focus(false);}
         return 0;
     case WM_ENTERMENULOOP:
         app->controlDragging=false;if(GetCapture()==app->videoWindow)ReleaseCapture();
@@ -2896,8 +2975,8 @@ LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
     case WM_TIMER:
         if(wParam==kControlTimer){UpdateControlUi(*app);return 0;}
         if (wParam == kTickTimer) {
-            if (app->server.WatchdogTick()) {
-                app->server.RestartListener();
+            if (app->server.WatchdogTick() && !app->server.RestartListener()) {
+                RestartService(*app, false);
             }
             if (app->videoRecoverAt && GetTickCount64() >= app->videoRecoverAt) {
                 RecoverVideo(*app, false);
@@ -2959,12 +3038,13 @@ LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
         return 0;
 
     case WM_APP_CLIENT_REQUEST: {
-        auto* info = reinterpret_cast<ClientInfo*>(lParam);
-        app->client = *info;
-        delete info;
-        app->notice.clear();
-        UpdateTitle(*app);
-        InvalidateRect(window, nullptr, FALSE);
+        const auto requests = app->server.TakeClientRequests();
+        if (!requests.empty()) {
+            app->client = requests.back();
+            app->notice.clear();
+            UpdateTitle(*app);
+            InvalidateRect(window, nullptr, FALSE);
+        }
         return 0;
     }
     case WM_APP_CONNECTIONS:
@@ -2973,12 +3053,15 @@ LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
             app->control.Mirror(false);
             app->client = ClientInfo{};
             app->mirrorRunning = false;
+            SetThreadExecutionState(ES_CONTINUOUS);
         }
         UpdateTitle(*app);
         InvalidateRect(window, nullptr, FALSE);
         return 0;
     case WM_APP_SERVER_RESET:
-        app->server.RestartListener();
+        if (!app->server.RestartListener()) {
+            RestartService(*app, false);
+        }
         return 0;
     case WM_APP_MIRROR_RUNNING:
         app->mirrorRunning = wParam != 0;
@@ -2997,7 +3080,14 @@ LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
         app->hasPicture = wParam != 0;
         app->pictureWidth = LOWORD(lParam);
         app->pictureHeight = HIWORD(lParam);
-        if(!app->hasPicture)app->control.Picture(false,0,0);
+        if (!app->hasPicture) {
+            app->controlDragging = false;
+            if (GetCapture() == app->videoWindow) {
+                ReleaseCapture();
+            }
+            app->wheel.Reset();
+            app->control.Picture(false, 0, 0);
+        }
         ShowWindow(app->videoWindow, app->hasPicture ? SW_SHOWNA : SW_HIDE);
         if (app->hasPicture) {
             app->video.RequestRedraw();
@@ -3017,9 +3107,14 @@ LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
         return 0;
 
     case WM_APP_RECORDER: {
-        auto* notice = reinterpret_cast<RecorderNotice*>(lParam);
-        OnRecorderNotice(*app, *notice);
-        delete notice;
+        std::vector<RecorderNotice> pending;
+        {
+            std::lock_guard<std::mutex> lock(app->recorderNotices->mutex);
+            pending.swap(app->recorderNotices->items);
+        }
+        for (const RecorderNotice& notice : pending) {
+            OnRecorderNotice(*app, notice);
+        }
         return 0;
     }
 
@@ -3031,6 +3126,12 @@ LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
 
     case WM_APP_ADAPTER:
         OnAdapterChecked(*app, wParam);
+        return 0;
+
+    case WM_APP_NETWORK:
+        if (auto result = app->networkMonitor.Take()) {
+            ApplyNetworkResult(*app, std::move(*result));
+        }
         return 0;
 
     case WM_APP_VIDEO_DEVICE_LOST:
@@ -3055,11 +3156,12 @@ LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-void ParseCommandLine(App& app) {
+std::vector<std::string> ParseCommandLine(App& app) {
+    std::vector<std::string> warnings;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) {
-        return;
+        return warnings;
     }
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg = argv[i];
@@ -3070,7 +3172,7 @@ void ParseCommandLine(App& app) {
         } else if (arg == L"--control-phone" && i + 1 < argc) {
             const auto token=WideToUtf8(argv[++i]);
             if(token.size()==16 && token.find_first_not_of("0123456789abcdef")==std::string::npos)app.controlPhoneOverride=token;
-            else LOGW("[CONTROL] --control-phone requires 16 lowercase hexadecimal characters");
+            else warnings.push_back("[CONTROL] --control-phone requires 16 lowercase hexadecimal characters");
         } else if (arg == L"--selftest-audio") {
             app.selfTestAudio = true;
         } else if (arg == L"--selftest-tone") {
@@ -3125,7 +3227,7 @@ void ParseCommandLine(App& app) {
                 app.selfTestBluetooth = argv[++i];
             }
             if (app.selfTestBluetooth != L"probe" && !bluetooth_check::ParseSelfTest(app.selfTestBluetooth)) {
-                LOGW("[SELFTEST] --selftest-bluetooth needs none, no-peripheral, ready or probe; nothing is simulated");
+                warnings.push_back("[SELFTEST] --selftest-bluetooth needs none, no-peripheral, ready or probe; nothing is simulated");
             }
         } else if (arg == L"--selftest-network") {
             // Gives every connected network this Windows network type. A self-test even without a value.
@@ -3134,12 +3236,12 @@ void ParseCommandLine(App& app) {
                 app.selfTestNetwork = argv[++i];
             }
             if (!network_check::ValidSelfTest(app.selfTestNetwork)) {
-                LOGW("[SELFTEST] --selftest-network needs public, private, mixed, public-allowed or unknown; the real "
-                     "network types are shown");
+                warnings.push_back("[SELFTEST] --selftest-network needs public, private, mixed, public-allowed or unknown; the real network types are shown");
             }
         }
     }
     LocalFree(argv);
+    return warnings;
 }
 
 BOOL CALLBACK FindPrimaryWindow(HWND window, LPARAM result) {
@@ -3181,7 +3283,61 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g_app = &app;
     app.instance = instance;
 
+    HANDLE instanceMutex = nullptr;
+    bool logReady = false;
+    bool comReady = false;
+    bool wsaReady = false;
+    bool uiReady = false;
+    struct MainCleanup {
+        App& app;
+        HANDLE& instanceMutex;
+        bool& logReady;
+        bool& comReady;
+        bool& wsaReady;
+        bool& uiReady;
+        ~MainCleanup() {
+            Shutdown(app);
+            for (HFONT font : {app.uiFont, app.uiBold, app.uiTitle, app.iconFont}) {
+                if (font) {
+                    DeleteObject(font);
+                }
+            }
+            if (app.idleIcon) {
+                DestroyIcon(app.idleIcon);
+            }
+            if (app.accelerators) {
+                DestroyAcceleratorTable(app.accelerators);
+            }
+            if (app.menu) {
+                DestroyMenu(app.menu);  // never attached to the window, so it is not destroyed with it
+            }
+            if (uiReady) {
+                ui::Shutdown();
+            }
+            if (instanceMutex) {
+                CloseHandle(instanceMutex);
+            }
+            if (wsaReady) {
+                WSACleanup();
+            }
+            if (comReady) {
+                CoUninitialize();
+            }
+            if (logReady) {
+                LOGI("--- PhonePort exiting ---");
+                applog::Shutdown();
+            }
+            g_app = nullptr;
+        }
+    } cleanup{app, instanceMutex, logReady, comReady, wsaReady, uiReady};
+
+    // Parse CLI before AppDataDir() so self-tests mark settings read-only before any
+    // packaged first-run settings carry-over can run.
+    const auto cliWarnings = ParseCommandLine(app);
+    SetSettingsReadOnly(SelfTesting(app));
+
     applog::Init(AppDataDir() + L"\\debug.txt");
+    logReady = true;
     LOGI("--- PhonePort " APP_VERSION_STRING " starting ---");
     app.packaged = package_info::HasIdentity();
     if (app.packaged) {
@@ -3190,24 +3346,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         LOGI("[PACKAGE] no package identity (not installed from an MSIX package)");
     }
     LogDataFolder();
-    ParseCommandLine(app);
+    for (const std::string& warning : cliWarnings) {
+        LOGW("%s", warning.c_str());
+    }
     // A run with --exit-after is unattended and must end on its own, so it saves
     // the report without showing the dialog.
     crash::Install(app.exitAfterSeconds == 0);
 
-    HANDLE instanceMutex = nullptr;
     if (!SelfTesting(app)) {
         instanceMutex = CreateMutexW(nullptr, FALSE, kInstanceMutex);
-        if (instanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        const DWORD mutexError = GetLastError();
+        if ((instanceMutex && mutexError == ERROR_ALREADY_EXISTS) || (!instanceMutex && mutexError == ERROR_ACCESS_DENIED)) {
             LOGI("PhonePort is already running; bringing that receiver forward and exiting");
             HandOverToRunningReceiver(app.exportFrames);
-            CloseHandle(instanceMutex);
-            applog::Shutdown();
-            g_app = nullptr;
             return 0;
         }
         if (!instanceMutex) {
-            LOGW("could not create the single-instance mutex (error %lu)", GetLastError());
+            LOGW("could not create the single-instance mutex (error %lu)", mutexError);
         }
     }
 
@@ -3216,7 +3371,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, nullptr);
 
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    if (FAILED(hr)) {
+    if (SUCCEEDED(hr)) {
+        comReady = true;
+    } else {
         LOGE("CoInitializeEx failed hr=0x%08lX", hr);
     }
     WSADATA wsa{};
@@ -3226,6 +3383,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         MessageBoxW(nullptr, L"Windows Sockets could not be initialized.", kAppTitle, MB_OK | MB_ICONERROR);
         return 1;
     }
+    wsaReady = true;
 
     app.settings.Load();
     if(!app.controlPhoneOverride.empty()){app.settings.controlPhone=app.controlPhoneOverride;app.settings.controlSender.clear();app.settings.Save();}
@@ -3258,6 +3416,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     }
 
     ui::Startup();
+    uiReady = true;
 
     WNDCLASSEXW mainClass{sizeof(WNDCLASSEXW)};
     mainClass.style = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;
@@ -3382,11 +3541,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     app.addresses = NetworkSummary();
     LOGI("[NET] local addresses: %ls", app.addresses.empty() ? L"none" : app.addresses.c_str());
     wchar_t executable[MAX_PATH * 2] = L"";
-    if (!GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable))) {
+    const DWORD exeLen = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
+    if (exeLen == 0 || exeLen >= ARRAYSIZE(executable)) {
         LOGW("[NET] could not read this program's path (error %lu); the firewall check cannot match its rules", GetLastError());
+        executable[0] = L'\0';
     }
     app.executable = executable;
     app.packageSid = package_info::Sid();
+    app.networkMonitor.Start(app.executable, app.packageSid, [window = app.window, alive = app.alive] {
+        if (alive->load()) {
+            PostMessageW(window, WM_APP_NETWORK, 0, 0);
+        }
+    });
     RefreshNetwork(app, true);
     if (!SelfTesting(app) && app.serviceStarted) StartServer(app);
     UpdateTitle(app);
@@ -3433,30 +3599,5 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         DispatchMessageW(&message);
     }
 
-    // Normally already done in WM_DESTROY; repeated here in case the window was never created.
-    Shutdown(app);
-    for (HFONT font : {app.uiFont, app.uiBold, app.uiTitle, app.iconFont}) {
-        if (font) {
-            DeleteObject(font);
-        }
-    }
-    if (app.idleIcon) {
-        DestroyIcon(app.idleIcon);
-    }
-    if (app.accelerators) {
-        DestroyAcceleratorTable(app.accelerators);
-    }
-    if (app.menu) {
-        DestroyMenu(app.menu);  // never attached to the window, so it is not destroyed with it
-    }
-    ui::Shutdown();
-    if (instanceMutex) {
-        CloseHandle(instanceMutex);
-    }
-    WSACleanup();
-    CoUninitialize();
-    LOGI("--- PhonePort exiting ---");
-    applog::Shutdown();
-    g_app = nullptr;
     return static_cast<int>(message.wParam);
 }

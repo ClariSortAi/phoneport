@@ -77,8 +77,8 @@ struct mdnsd_s {
     uint32_t ipv4_addr;
     unsigned char ipv6_addr[16];
     unsigned int ipv6_scope_id;
-    int sock_fd4;
-    int sock_fd6;
+    SOCKET sock_fd4;
+    SOCKET sock_fd6;
     int running;
     thread_handle_t thread;
     mutex_handle_t mutex;
@@ -88,6 +88,7 @@ struct mdnsd_s {
     int interface_count;
     mdns_interface_t seen[MDNS_MAX_INTERFACES];
     int seen_count;
+    int join_incomplete;
     LPFN_WSARECVMSG recvmsg_fn;
     HANDLE change_handle;
     volatile LONG change_pending;
@@ -142,7 +143,7 @@ static int mdns_put_name(mdns_packet_t *packet, const char *name)
         const char *dot = strchr(label, '.');
         size_t length = dot ? (size_t) (dot - label) : strlen(label);
 
-        if (length > 63 || mdns_put_u8(packet, (unsigned int) length)) {
+        if (length == 0 || length > 63 || mdns_put_u8(packet, (unsigned int) length)) {
             return -1;
         }
         if (mdns_put_bytes(packet, label, length)) {
@@ -369,79 +370,6 @@ static int mdns_query_type_matches(uint16_t query_type, uint16_t record_type)
     return query_type == record_type || query_type == DNS_TYPE_ANY;
 }
 
-static uint32_t mdns_get_default_ipv4(void)
-{
-    uint32_t addr = 0;
-#ifdef _WIN32
-    ULONG buflen = 15000;
-    PIP_ADAPTER_ADDRESSES pAddresses = NULL;
-    DWORD dwRetVal = 0;
-
-    pAddresses = (IP_ADAPTER_ADDRESSES *) malloc(buflen);
-    if (!pAddresses) {
-        return 0;
-    }
-    dwRetVal = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS, NULL, pAddresses, &buflen);
-    if (dwRetVal == ERROR_BUFFER_OVERFLOW) {
-        free(pAddresses);
-        pAddresses = (IP_ADAPTER_ADDRESSES *) malloc(buflen); 
-        if (!pAddresses) {
-            return 0;
-        }
-        dwRetVal = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS, NULL, pAddresses, &buflen);
-    }
-    
-    if (dwRetVal == NO_ERROR) {
-        PIP_ADAPTER_ADDRESSES pCurr = pAddresses;
-        while (pCurr) {
-            // Precise target filters to bypass the Hyper-V virtual adapter loopback capture
-            if (pCurr->OperStatus == IfOperStatusUp && 
-                pCurr->IfType != IF_TYPE_SOFTWARE_LOOPBACK &&
-                pCurr->FirstGatewayAddress != NULL && 
-                wcsstr(pCurr->Description, L"Hyper-V") == NULL &&
-                wcsstr(pCurr->Description, L"Virtual") == NULL &&
-                wcsstr(pCurr->Description, L"WSL") == NULL &&
-                wcsstr(pCurr->Description, L"vEthernet") == NULL) {
-                
-                if (pCurr->FirstUnicastAddress != NULL) {
-                    struct sockaddr_in *sockaddr_ipv4 = (struct sockaddr_in *)pCurr->FirstUnicastAddress->Address.lpSockaddr;
-                    addr = sockaddr_ipv4->sin_addr.s_addr;
-                    break; 
-                }
-            }
-            pCurr = pCurr->Next;
-        }
-    }
-    free(pAddresses);
-#else    
-    int fd;
-    struct sockaddr_in remote;
-    struct sockaddr_in local;
-    socklen_t local_len = sizeof(local);
-
-    fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd == -1) {
-        return 0;
-    }
-
-    memset(&remote, 0, sizeof(remote));
-    remote.sin_family = AF_INET;
-    remote.sin_port = htons(MDNS_PORT);
-    inet_pton(AF_INET, MDNS_ADDR4, &remote.sin_addr);
-
-    if (connect(fd, (struct sockaddr *) &remote, sizeof(remote)) == 0 &&
-        getsockname(fd, (struct sockaddr *) &local, &local_len) == 0) {
-        addr = local.sin_addr.s_addr;
-    }
-
-    CLOSESOCKET(fd);
-#endif
-    //printf("local ipv4 address %d.%d.%d.%d\n",  (addr & 0xff), ((addr >> 8) & 0xff),
-    //       ((addr >> 16) & 0xff),((addr >> 24) & 0xff));
-    
-    return addr;
-}
-
 static int mdns_get_default_ipv6(unsigned char addr[16], unsigned int *scope_id)
 {
 #ifdef WIN32
@@ -529,11 +457,12 @@ static int mdns_list_interfaces(mdns_interface_t *out, int max)
         return -1;
     }
     for (IP_ADAPTER_ADDRESSES *a = adapters; a && count < max; a = a->Next) {
-        if (a->OperStatus != IfOperStatusUp ||
+        if (a->OperStatus != IfOperStatusUp || a->IfIndex == 0 ||
             (a->IfType != IF_TYPE_ETHERNET_CSMACD && a->IfType != IF_TYPE_IEEE80211) ||
             (a->Flags & IP_ADAPTER_NO_MULTICAST) ||
-            wcsstr(a->Description, L"Hyper-V") || wcsstr(a->Description, L"Virtual")) continue;
+            (a->Description && (wcsstr(a->Description, L"Hyper-V") || wcsstr(a->Description, L"Virtual")))) continue;
         for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u; u = u->Next) {
+            if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
             struct sockaddr_in *v4 = (struct sockaddr_in *)u->Address.lpSockaddr;
             uint32_t host = ntohl(v4->sin_addr.s_addr);
             if ((host & 0xffff0000u) == 0xa9fe0000u || !host) continue;
@@ -549,7 +478,7 @@ static int mdns_list_interfaces(mdns_interface_t *out, int max)
 
 /* Joins or leaves the mDNS group on one adapter. The adapter is named by its
  * index (0.0.0.<index>), which stays valid when its address changes. */
-static int mdns_membership(int fd, unsigned int index, int join)
+static int mdns_membership(SOCKET fd, unsigned int index, int join)
 {
     struct ip_mreq mreq;
     memset(&mreq, 0, sizeof(mreq));
@@ -562,7 +491,7 @@ static int mdns_membership(int fd, unsigned int index, int join)
 /* Replaces the joined adapters with `fresh`. Every old group is left first:
  * Windows refuses a second join on an adapter, and only a new join is certain
  * to be live after the adapter went away and came back. Mutex held. */
-static void mdns_join_interfaces_locked(mdnsd_t *mdnsd, int fd,
+static void mdns_join_interfaces_locked(mdnsd_t *mdnsd, SOCKET fd,
                                         const mdns_interface_t *fresh, int count)
 {
     int joined = 0;
@@ -577,14 +506,15 @@ static void mdns_join_interfaces_locked(mdnsd_t *mdnsd, int fd,
     }
     mdnsd->interface_count = joined;
     mdnsd->ipv4_addr = joined ? mdnsd->interfaces[0].addr : 0;
+    mdnsd->join_incomplete = (joined < count);
     memset(mdnsd->seen, 0, sizeof(mdnsd->seen));
     memcpy(mdnsd->seen, fresh, (size_t) count * sizeof(*fresh));
     mdnsd->seen_count = count;
 }
 
-static int mdns_open_socket4(mdnsd_t *mdnsd)
+static SOCKET mdns_open_socket4(mdnsd_t *mdnsd, int *error_out)
 {
-    int fd;
+    SOCKET fd;
     int one = 1;
     unsigned char ttl = 255;
     unsigned char loop = 1;
@@ -592,9 +522,12 @@ static int mdns_open_socket4(mdnsd_t *mdnsd)
     mdns_interface_t fresh[MDNS_MAX_INTERFACES];
     int count;
 
+    *error_out = 0;
     fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd == -1) {
-        return -SOCKET_GET_ERROR();
+    if (fd == INVALID_SOCKET) {
+        int err = SOCKET_GET_ERROR();
+        *error_out = err ? -err : -1;
+        return INVALID_SOCKET;
     }
 
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *) &one, sizeof(one));
@@ -605,9 +538,10 @@ static int mdns_open_socket4(mdnsd_t *mdnsd)
     setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, (const char *) &loop, sizeof(loop));
 
     if (setsockopt(fd, IPPROTO_IP, IP_PKTINFO, (const char *)&one, sizeof(one)) == SOCKET_ERROR) {
-        int error = SOCKET_GET_ERROR();
+        int err = SOCKET_GET_ERROR();
+        *error_out = err ? -err : -1;
         CLOSESOCKET(fd);
-        return -error;
+        return INVALID_SOCKET;
     }
 
     memset(&addr, 0, sizeof(addr));
@@ -615,10 +549,11 @@ static int mdns_open_socket4(mdnsd_t *mdnsd)
     addr.sin_port = htons(MDNS_PORT);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
 
-    if (bind(fd, (struct sockaddr *) &addr, sizeof(addr)) == -1) {
-        int error = SOCKET_GET_ERROR();
+    if (bind(fd, (struct sockaddr *) &addr, sizeof(addr)) == SOCKET_ERROR) {
+        int err = SOCKET_GET_ERROR();
+        *error_out = err ? -err : -1;
         CLOSESOCKET(fd);
-        return -error;
+        return INVALID_SOCKET;
     }
 
     /* With no adapter up yet the socket still opens. The responder thread joins
@@ -630,22 +565,26 @@ static int mdns_open_socket4(mdnsd_t *mdnsd)
     return fd;
 }
 
-static int mdns_open_socket6(unsigned int scope_id)
+static SOCKET mdns_open_socket6(unsigned int scope_id, int *error_out)
 {
-    int fd;
+    SOCKET fd;
     int one = 1;
     int hops = 255;
     unsigned int loop = 1;
     struct sockaddr_in6 addr;
     struct ipv6_mreq mreq;
 
+    *error_out = 0;
     if (!scope_id) {
-        return -1;
+        *error_out = -1;
+        return INVALID_SOCKET;
     }
 
     fd = socket(AF_INET6, SOCK_DGRAM, 0);
-    if (fd == -1) {
-        return -SOCKET_GET_ERROR();
+    if (fd == INVALID_SOCKET) {
+        int err = SOCKET_GET_ERROR();
+        *error_out = err ? -err : -1;
+        return INVALID_SOCKET;
     }
 
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *) &one, sizeof(one));
@@ -662,20 +601,22 @@ static int mdns_open_socket6(unsigned int scope_id)
     addr.sin6_port = htons(MDNS_PORT);
     addr.sin6_addr = in6addr_any;
 
-    if (bind(fd, (struct sockaddr *) &addr, sizeof(addr)) == -1) {
-        int error = SOCKET_GET_ERROR();
+    if (bind(fd, (struct sockaddr *) &addr, sizeof(addr)) == SOCKET_ERROR) {
+        int err = SOCKET_GET_ERROR();
+        *error_out = err ? -err : -1;
         CLOSESOCKET(fd);
-        return -error;
+        return INVALID_SOCKET;
     }
 
     memset(&mreq, 0, sizeof(mreq));
     inet_pton(AF_INET6, MDNS_ADDR6, &mreq.ipv6mr_multiaddr);
     mreq.ipv6mr_interface = scope_id;
     if (setsockopt(fd, IPPROTO_IPV6, IPV6_JOIN_GROUP,
-                   (const char *) &mreq, sizeof(mreq)) == -1) {
-        int error = SOCKET_GET_ERROR();
+                   (const char *) &mreq, sizeof(mreq)) == SOCKET_ERROR) {
+        int err = SOCKET_GET_ERROR();
+        *error_out = err ? -err : -1;
         CLOSESOCKET(fd);
-        return -error;
+        return INVALID_SOCKET;
     }
 
     return fd;
@@ -804,7 +745,7 @@ static void mdns_send_packet4(mdnsd_t *mdnsd, const mdns_packet_t *packet,
 {
     struct sockaddr_in addr;
 
-    if (mdnsd->sock_fd4 == -1 || !packet->length) {
+    if (mdnsd->sock_fd4 == INVALID_SOCKET || !packet->length) {
         return;
     }
 
@@ -831,7 +772,7 @@ static void mdns_send_packet6(mdnsd_t *mdnsd, const mdns_packet_t *packet,
 {
     struct sockaddr_in6 addr;
 
-    if (mdnsd->sock_fd6 == -1 || !packet->length) {
+    if (mdnsd->sock_fd6 == INVALID_SOCKET || !packet->length) {
         return;
     }
 
@@ -1052,8 +993,8 @@ static void mdns_refresh_interfaces(mdnsd_t *mdnsd, int force)
     }
 
     MUTEX_LOCK(mdnsd->mutex);
-    if (mdnsd->running && mdnsd->sock_fd4 != -1 &&
-        (force || count != mdnsd->seen_count ||
+    if (mdnsd->running && mdnsd->sock_fd4 != INVALID_SOCKET &&
+        (force || mdnsd->join_incomplete || count != mdnsd->seen_count ||
          memcmp(fresh, mdnsd->seen, (size_t) count * sizeof(*fresh)))) {
         mdns_join_interfaces_locked(mdnsd, mdnsd->sock_fd4, fresh, count);
         mdns_announce_locked(mdnsd, MDNSD_TTL_SERVICE);
@@ -1070,9 +1011,8 @@ static THREAD_RETVAL mdns_thread(void *arg)
     for (;;) {
         fd_set rfds;
         struct timeval tv;
-        int fd4;
-        int fd6;
-        int max_fd = -1;
+        SOCKET fd4;
+        SOCKET fd6;
         int running;
         int ret;
         ULONGLONG now;
@@ -1083,7 +1023,7 @@ static THREAD_RETVAL mdns_thread(void *arg)
         running = mdnsd->running;
         MUTEX_UNLOCK(mdnsd->mutex);
 
-        if (!running || (fd4 == -1 && fd6 == -1)) {
+        if (!running || (fd4 == INVALID_SOCKET && fd6 == INVALID_SOCKET)) {
             break;
         }
 
@@ -1101,21 +1041,22 @@ static THREAD_RETVAL mdns_thread(void *arg)
         }
 
         FD_ZERO(&rfds);
-        if (fd4 != -1) {
+        if (fd4 != INVALID_SOCKET) {
             FD_SET(fd4, &rfds);
-            max_fd = fd4;
         }
-        if (fd6 != -1) {
+        if (fd6 != INVALID_SOCKET) {
             FD_SET(fd6, &rfds);
-            if (fd6 > max_fd) {
-                max_fd = fd6;
-            }
         }
         tv.tv_sec = 0;
         tv.tv_usec = 250000;
 
-        ret = select(max_fd + 1, &rfds, NULL, NULL, &tv);
-        if (ret > 0 && fd4 != -1 && FD_ISSET(fd4, &rfds)) {
+        /* On Winsock, nfds is ignored by select(); pass 0 so 64-bit SOCKET handles are never truncated. */
+        ret = select(0, &rfds, NULL, NULL, &tv);
+        if (ret == SOCKET_ERROR) {
+            Sleep(250);
+            continue;
+        }
+        if (ret > 0 && fd4 != INVALID_SOCKET && FD_ISSET(fd4, &rfds)) {
             unsigned char buffer[MDNS_MAX_PACKET];
             struct sockaddr_in from;
             char control[WSA_CMSG_SPACE(sizeof(IN_PKTINFO))];
@@ -1144,7 +1085,7 @@ static THREAD_RETVAL mdns_thread(void *arg)
                                   MDNS_FAMILY_IPV4, &from, from.sin_port, index);
             }
         }
-        if (ret > 0 && fd6 != -1 && FD_ISSET(fd6, &rfds)) {
+        if (ret > 0 && fd6 != INVALID_SOCKET && FD_ISSET(fd6, &rfds)) {
             unsigned char buffer[MDNS_MAX_PACKET];
             struct sockaddr_in6 from;
             socklen_t from_len = sizeof(from);
@@ -1185,8 +1126,8 @@ mdnsd_t *mdnsd_init(const char *host_name)
 
     snprintf(mdnsd->host_name, sizeof(mdnsd->host_name), "%s",
              host_name && *host_name ? host_name : "UxPlay.local");
-    mdnsd->sock_fd4 = -1;
-    mdnsd->sock_fd6 = -1;
+    mdnsd->sock_fd4 = INVALID_SOCKET;
+    mdnsd->sock_fd6 = INVALID_SOCKET;
     MUTEX_CREATE(mdnsd->mutex);
     return mdnsd;
 }
@@ -1219,30 +1160,23 @@ int mdnsd_start(mdnsd_t *mdnsd)
 
     mdns_get_default_ipv6(mdnsd->ipv6_addr, &mdnsd->ipv6_scope_id);
 
-    mdnsd->sock_fd4 = mdns_open_socket4(mdnsd);
-    if (mdnsd->sock_fd4 < 0) {
-        error4 = mdnsd->sock_fd4;
-        mdnsd->sock_fd4 = -1;
-    }
-    if (mdnsd->sock_fd4 != -1) {
+    mdnsd->sock_fd4 = mdns_open_socket4(mdnsd, &error4);
+    if (mdnsd->sock_fd4 != INVALID_SOCKET) {
         GUID guid = WSAID_WSARECVMSG;
         DWORD returned = 0;
         if (WSAIoctl(mdnsd->sock_fd4, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid,
                      sizeof(guid), &mdnsd->recvmsg_fn, sizeof(mdnsd->recvmsg_fn),
                      &returned, NULL, NULL) != 0) {
-            error4 = -SOCKET_GET_ERROR();
+            int err = SOCKET_GET_ERROR();
+            error4 = err ? -err : -1;
             CLOSESOCKET(mdnsd->sock_fd4);
-            mdnsd->sock_fd4 = -1;
+            mdnsd->sock_fd4 = INVALID_SOCKET;
         }
     }
 
-    mdnsd->sock_fd6 = mdns_open_socket6(mdnsd->ipv6_scope_id);
-    if (mdnsd->sock_fd6 < 0) {
-        error6 = mdnsd->sock_fd6;
-        mdnsd->sock_fd6 = -1;
-    }
+    mdnsd->sock_fd6 = mdns_open_socket6(mdnsd->ipv6_scope_id, &error6);
 
-    if (mdnsd->sock_fd4 == -1 && mdnsd->sock_fd6 == -1) {
+    if (mdnsd->sock_fd4 == INVALID_SOCKET && mdnsd->sock_fd6 == INVALID_SOCKET) {
         MUTEX_UNLOCK(mdnsd->mutex);
         return error4 ? error4 : error6;
     }
@@ -1250,13 +1184,13 @@ int mdnsd_start(mdnsd_t *mdnsd)
     mdnsd->running = 1;
     THREAD_CREATE(mdnsd->thread, mdns_thread, mdnsd);
     if (!mdnsd->thread) {
-        if (mdnsd->sock_fd4 != -1) {
+        if (mdnsd->sock_fd4 != INVALID_SOCKET) {
             CLOSESOCKET(mdnsd->sock_fd4);
-            mdnsd->sock_fd4 = -1;
+            mdnsd->sock_fd4 = INVALID_SOCKET;
         }
-        if (mdnsd->sock_fd6 != -1) {
+        if (mdnsd->sock_fd6 != INVALID_SOCKET) {
             CLOSESOCKET(mdnsd->sock_fd6);
-            mdnsd->sock_fd6 = -1;
+            mdnsd->sock_fd6 = INVALID_SOCKET;
         }
         mdnsd->running = 0;
         MUTEX_UNLOCK(mdnsd->mutex);
@@ -1276,8 +1210,8 @@ int mdnsd_start(mdnsd_t *mdnsd)
 
 void mdnsd_stop(mdnsd_t *mdnsd)
 {
-    int fd4 = -1;
-    int fd6 = -1;
+    SOCKET fd4 = INVALID_SOCKET;
+    SOCKET fd6 = INVALID_SOCKET;
     thread_handle_t thread = 0;
     HANDLE change_handle = NULL;
 
@@ -1292,8 +1226,8 @@ void mdnsd_stop(mdnsd_t *mdnsd)
         fd6 = mdnsd->sock_fd6;
         thread = mdnsd->thread;
         change_handle = mdnsd->change_handle;
-        mdnsd->sock_fd4 = -1;
-        mdnsd->sock_fd6 = -1;
+        mdnsd->sock_fd4 = INVALID_SOCKET;
+        mdnsd->sock_fd6 = INVALID_SOCKET;
         mdnsd->thread = 0;
         mdnsd->change_handle = NULL;
     }
@@ -1310,10 +1244,10 @@ void mdnsd_stop(mdnsd_t *mdnsd)
     if (thread) {
         THREAD_JOIN(thread);
     }
-    if (fd4 != -1) {
+    if (fd4 != INVALID_SOCKET) {
         CLOSESOCKET(fd4);
     }
-    if (fd6 != -1) {
+    if (fd6 != INVALID_SOCKET) {
         CLOSESOCKET(fd6);
     }
 }

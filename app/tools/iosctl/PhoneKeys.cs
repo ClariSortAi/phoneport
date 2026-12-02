@@ -12,7 +12,18 @@ static class PhoneKeys {
         "ÜŸãñõÃÑÕçÇåÅøØæÆœŒß¡"+
         "¿€£¥¢©®™°§¶•…–—“”‘’«"+
         "»±≠µπ÷≤≥";
-    internal const char NoBreakSpace=' ';
+    internal const char NoBreakSpace='\u00A0';
+    // The first 48 entries in OptionCharacters are dead-key accented letters (two HID strokes each).
+    const int DeadKeyOptionCount=48;
+    internal static int StrokeEstimate(string text) {
+        if(String.IsNullOrEmpty(text))return 0;
+        int strokes=0;
+        foreach(char ch in text) {
+            int idx=OptionCharacters.IndexOf(ch);
+            strokes+=(idx>=0 && idx<DeadKeyOptionCount)?2:1;
+        }
+        return strokes;
+    }
     internal static bool Typable(char ch) {
         return ch=='\t' || ch=='\n' || (ch>=32 && ch<=126) || ch==NoBreakSpace || OptionCharacters.IndexOf(ch)>=0;
     }
@@ -23,8 +34,11 @@ static class PhoneKeys {
             char ch=text[i];
             if(Typable(ch))continue;
             string shown;
+            UnicodeCategory cat=CharUnicodeInfo.GetUnicodeCategory(ch);
             if(Char.IsHighSurrogate(ch) && i+1<text.Length && Char.IsLowSurrogate(text[i+1]))shown="\""+text.Substring(i,2)+"\"";
-            else if(ch<32 || (ch>=127 && ch<160) || Char.IsSurrogate(ch) || ch=='�')shown="U+"+((int)ch).ToString("X4",CultureInfo.InvariantCulture);
+            else if(ch<32 || (ch>=127 && ch<160) || Char.IsSurrogate(ch) || ch=='\uFFFD' ||
+                    cat==UnicodeCategory.Format || cat==UnicodeCategory.NonSpacingMark)
+                shown="U+"+((int)ch).ToString("X4",CultureInfo.InvariantCulture);
             else shown="\""+ch+"\"";
             return "Text not sent: "+shown+" cannot be typed on the iPhone's U.S. keyboard layout.";
         }

@@ -133,13 +133,19 @@ struct AirPlayServer::Callbacks {
 
     static void ConnDestroy(void* cls) {
         auto* self = Self(cls);
-        const int count = --self->openConnections_;
-        if (count <= 0) {
+        int current = self->openConnections_.load();
+        int next = 0;
+        do {
+            next = current > 0 ? current - 1 : 0;
+        } while (!self->openConnections_.compare_exchange_weak(current, next));
+        if (next == 0) {
             self->remoteClockOffset_ = 0;
+            self->clientVolumeDb_ = 0.0;
+            self->sink_->OnAudioVolume(1.0);
             self->sink_->OnAudioStop();
             self->sink_->OnMirrorState(false);
         }
-        PostMessageW(self->notify_, WM_APP_CONNECTIONS, static_cast<WPARAM>(count < 0 ? 0 : count), 0);
+        PostMessageW(self->notify_, WM_APP_CONNECTIONS, static_cast<WPARAM>(next), 0);
     }
 
     static void ConnFeedback(void* cls) { Self(cls)->missedFeedback_ = 0; }
@@ -152,13 +158,15 @@ struct AirPlayServer::Callbacks {
     }
 
     static void ReportClientRequest(void* cls, char* deviceId, char* model, char* name, bool* admit) {
-        Self(cls)->sink_->OnClientRequest(deviceId ? deviceId : "");
+        auto* self = Self(cls);
+        self->sink_->OnClientRequest(deviceId ? deviceId : "");
         *admit = true;
         LOGI("connection request from %s (%s), device id %s", name ? name : "?", model ? model : "?", deviceId ? deviceId : "?");
-        auto* info = new ClientInfo{name ? name : "", model ? model : "", deviceId ? deviceId : ""};
-        if (!PostMessageW(Self(cls)->notify_, WM_APP_CLIENT_REQUEST, 0, reinterpret_cast<LPARAM>(info))) {
-            delete info;
+        {
+            std::lock_guard<std::mutex> lock(self->clientRequestsMutex_);
+            self->clientRequests_.push_back(ClientInfo{name ? name : "", model ? model : "", deviceId ? deviceId : ""});
         }
+        PostMessageW(self->notify_, WM_APP_CLIENT_REQUEST, 0, 0);
     }
 
     // Maps the sender's timestamp onto the local clock the same way UxPlay does:
@@ -166,8 +174,13 @@ struct AirPlayServer::Callbacks {
     static uint64_t LocalPts(AirPlayServer* self, uint64_t ntpLocal, uint64_t ntpRemote) {
         uint64_t offset = self->remoteClockOffset_.load();
         if (!offset) {
-            offset = (ntpLocal ? ntpLocal : get_local_time()) - ntpRemote;
-            self->remoteClockOffset_ = offset;
+            const uint64_t computed = (ntpLocal ? ntpLocal : get_local_time()) - ntpRemote;
+            uint64_t expected = 0;
+            if (self->remoteClockOffset_.compare_exchange_strong(expected, computed)) {
+                offset = computed;
+            } else {
+                offset = expected;
+            }
         }
         return ntpRemote + offset;
     }
@@ -204,6 +217,9 @@ struct AirPlayServer::Callbacks {
 
     // AirPlay volume is in dB: 0 is full, -30 is the bottom of the slider, -144 is mute.
     static void AudioSetVolume(void* cls, float volume) {
+        if (!std::isfinite(volume)) {
+            return;
+        }
         auto* self = Self(cls);
         double gain = 0.0;
         if (volume <= -30.0f) {
@@ -435,26 +451,51 @@ void AirPlayServer::Stop() {
     openConnections_ = 0;
 }
 
-void AirPlayServer::RestartListener() {
+std::vector<ClientInfo> AirPlayServer::TakeClientRequests() {
+    std::vector<ClientInfo> taken;
+    std::lock_guard<std::mutex> lock(clientRequestsMutex_);
+    taken.swap(clientRequests_);
+    return taken;
+}
+
+bool AirPlayServer::RestartListener() {
     if (!raop_) {
-        return;
+        return false;
     }
     LOGI("restarting AirPlay listener");
     sink_->OnMirrorState(false);
     raop_t* raop = Raop(raop_);
     raop_stop_httpd(raop);
+    openConnections_ = 0;
+    clientVolumeDb_ = 0.0;
+    sink_->OnAudioVolume(1.0);
     sink_->OnAudioStop();
     sink_->OnVideoReset();
     raop_remove_known_connections(raop);
+    const unsigned short oldPort = port_;
     unsigned short port = raop_get_port(raop);
     if (raop_start_httpd(raop, &port) < 0) {
-        LOGE("raop_start_httpd failed during restart");
-        return;
+        LOGE("raop_start_httpd failed during restart; stopping advertisement");
+        missedFeedback_ = 0;
+        remoteClockOffset_ = 0;
+        Stop();
+        return false;
     }
     raop_set_port(raop, port);
     port_ = port;
+    if (dnssd_ && port != oldPort) {
+        dnssd_t* dnssd = Dnssd(dnssd_);
+        dnssd_unregister_raop(dnssd);
+        dnssd_unregister_airplay(dnssd);
+        if (dnssd_register_raop(dnssd, port) || dnssd_register_airplay(dnssd, port)) {
+            LOGE("mDNS re-registration failed for new port %u; stopping server", port);
+            Stop();
+            return false;
+        }
+    }
     missedFeedback_ = 0;
     remoteClockOffset_ = 0;
+    return true;
 }
 
 bool AirPlayServer::WatchdogTick() {

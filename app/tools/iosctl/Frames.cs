@@ -84,7 +84,10 @@ static class Frames {
         var data=new byte[size];int offset=0;
         while(offset<size) {
             var task=pipe.ReadAsync(data,offset,size-offset);
-            if(!task.Wait(Math.Max(0,1800-(int)clock.ElapsedMilliseconds))) {
+            bool completed;
+            try { completed=task.Wait(Math.Max(0,1800-(int)clock.ElapsedMilliseconds)); }
+            catch(AggregateException e) { throw e.InnerException??e; }
+            if(!completed) {
                 pipe.Dispose(); // cancel pending I/O before its completion resources die
                 try{task.Wait(1000);}catch(AggregateException){}
                 throw new TimeoutException("Frame read timed out");
@@ -121,13 +124,17 @@ static class Frames {
             uint size=BitConverter.ToUInt32(ReadExact(pipe,4,clock),0);
             if(size<2 || size>16384) throw new InvalidDataException("Invalid metadata length");
             var meta=Json.Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(ReadExact(pipe,(int)size,clock)));
+            if(meta==null) throw new InvalidDataException("Invalid frame metadata");
             if(inspect)ValidateStatus(meta,pid,(long)GetTickCount64());
             else Validate(meta,pid,(long)GetTickCount64(),retained);
             long bytes=Number(meta,"image_bytes");
             if(bytes<0 || bytes>51000000)throw new InvalidDataException("Frame exceeds limits");
-            byte[] data=ReadExact(pipe,(int)Number(meta,"image_bytes"),clock);
+            byte[] data=ReadExact(pipe,(int)bytes,clock);
             var ack=pipe.WriteAsync(new byte[]{75},0,1);
-            if(!ack.Wait(300)) {
+            bool acked;
+            try { acked=ack.Wait(300); }
+            catch(AggregateException e) { throw e.InnerException??e; }
+            if(!acked) {
                 pipe.Dispose();try{ack.Wait(1000);}catch(AggregateException){}
                 throw new TimeoutException("Frame acknowledgement timed out");
             }
@@ -148,7 +155,9 @@ sealed class FrameSession {
     string identity;
     internal void Check(PhoneFrame frame,bool input) {
         var m=frame.Meta;
-        string key=Frames.Text(m,"instance")+":"+Frames.Number(m,"generation")+":"+frame.Width+":"+frame.Height;
+        long w=frame.Image!=null?frame.Width:Frames.Number(m,"width");
+        long h=frame.Image!=null?frame.Height:Frames.Number(m,"height");
+        string key=Frames.Text(m,"instance")+":"+Frames.Number(m,"generation")+":"+w+":"+h;
         if(input) {
             Frames.RequireControl(m,(long)Frames.GetTickCount64());
             key+=":"+Frames.Number(m,"control_epoch")+":"+Frames.Text(m,"control_peer")+":"+Frames.Text(m,"control_sender");

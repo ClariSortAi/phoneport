@@ -100,25 +100,27 @@ struct PhoneLink {
     // A sender asked to mirror. Returns true when Bluetooth should be opened so that
     // sender's phone can connect.
     bool OnSender(const std::string& token) {
-        std::string next = pairs.Phone(token);
-        if (force && PhonePairs::Token(token) && !wanted.empty()) {
+        const bool validToken = PhonePairs::Token(token);
+        std::string next = validToken ? pairs.Phone(token) : std::string();
+        if (force && validToken && !wanted.empty()) {
             pairs.Set(token, wanted);
             next = wanted;
-        } else if (next.empty() && learn && PhonePairs::Token(token) && !wanted.empty()) {
+        } else if (next.empty() && learn && validToken && !wanted.empty()) {
             pairs.Set(token, wanted);
             next = wanted;
         } else if (!next.empty()) {
             pairs.Set(token, next);  // most recent first
         }
         force = learn = false;
-        sender = token;
+        sender = validToken ? token : std::string();
         wanted = next;
-        wantedSender = token;
+        wantedSender = validToken ? token : std::string();
         session = true;
         return !wanted.empty() && !detached;
     }
     // The user picked a phone from the list.
     void OnChoose(const std::string& phone) {
+        if (!PhonePairs::Token(phone)) return;
         detached = force = false;
         wanted = phone;
         if (session && PhonePairs::Token(sender)) {

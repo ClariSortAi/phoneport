@@ -53,10 +53,12 @@ sealed class Desktop : IDisposable {
     const uint CharMessage=0x0102,KeyDownMessage=0x0100,KeyUpMessage=0x0101;
     // PhonePort 1.0.3 and later take Home and key shortcuts as this message on the video window
     // (WM_APP + 40; main.cpp). wParam 0 asks, and the receiver answers InputReply; an older one
-    // answers 0. wParam 1 is Home; 2 is a key, lParam = HID usage | modifiers << 8.
+    // answers 0. wParam 1 is Home; 2 is a key, lParam = HID usage | modifiers << 8;
+    // 3 (from 1.0.4) is a Unicode codepoint submitted as ControlKind::Text (lParam 0 probes support).
     internal const uint InputMessage=0x8000+40;
     internal const long InputReply=0x50503031;
     bool? takesInput;
+    bool? takesTextInput;
     readonly Process process;
     readonly long started;
     readonly IntPtr main,video,previous;
@@ -74,17 +76,34 @@ sealed class Desktop : IDisposable {
     Point last;
     readonly Stopwatch heldClock=new Stopwatch();
     internal string RestoreWarning;
+    internal bool Submitted { get; private set; }
     internal bool Holding { get { return heldMouse!=0; } }
 
+    static IntPtr FindMainWindow(int pid) {
+        IntPtr current=IntPtr.Zero;
+        while((current=FindWindowEx(IntPtr.Zero,current,"AirWindowsMainWindow",null))!=IntPtr.Zero) {
+            uint actual;GetWindowThreadProcessId(current,out actual);
+            if(actual==pid)return current;
+        }
+        return IntPtr.Zero;
+    }
+
     internal Desktop(int pid,bool keep,bool foreground) {
-        process=Process.GetProcessById(pid);started=process.StartTime.ToFileTimeUtc();
-        if(!Receiver.IsReceiverName(process.ProcessName)) throw new ArgumentException("PID is not a PhonePort receiver");
-        main=process.MainWindowHandle;
-        if(main==IntPtr.Zero) throw new InvalidOperationException("Receiver window not found");
-        video=FindWindowEx(main,IntPtr.Zero,"AirWindowsVideoWindow",null);
-        uint actual;thread=GetWindowThreadProcessId(video,out actual);
-        if(video==IntPtr.Zero || actual!=pid) throw new InvalidOperationException("Receiver video window not found");
-        previous=GetForegroundWindow();keepFocus=keep;background=!foreground;
+        process=Process.GetProcessById(pid);
+        try {
+            started=process.StartTime.ToFileTimeUtc();
+            if(!Receiver.IsReceiverName(process.ProcessName)) throw new ArgumentException("PID is not a PhonePort receiver");
+            main=FindMainWindow(pid);
+            if(main==IntPtr.Zero)main=process.MainWindowHandle;
+            if(main==IntPtr.Zero) throw new InvalidOperationException("Receiver window not found");
+            video=FindWindowEx(main,IntPtr.Zero,"AirWindowsVideoWindow",null);
+            uint actual;thread=GetWindowThreadProcessId(video,out actual);
+            if(video==IntPtr.Zero || actual!=pid) throw new InvalidOperationException("Receiver video window not found");
+            previous=GetForegroundWindow();keepFocus=keep;background=!foreground;
+        } catch {
+            process.Dispose();
+            throw;
+        }
     }
     // Foreground: where the picture area is on the desktop. Background: its own client area,
     // which stays the same wherever the window is and whatever covers it.
@@ -143,7 +162,9 @@ sealed class Desktop : IDisposable {
     static long PersonIdleMs() {
         var info=new LastInput{size=(uint)Marshal.SizeOf(typeof(LastInput))};
         if(!GetLastInputInfo(ref info))throw new InvalidOperationException("Could not read when the mouse or keyboard was last used; input stopped without replay");
-        return unchecked((uint)Environment.TickCount-info.tick);
+        // Signed 32-bit difference fails closed (0 ms idle) if the tick clock skews slightly ahead.
+        int delta=unchecked(Environment.TickCount-(int)info.tick);
+        return delta<0?0:delta;
     }
     // The person at the PC comes first. On 2026-11-20 a scripted tap and Home landed while
     // the owner was using the mirrored phone himself, six seconds after his last click.
@@ -154,8 +175,11 @@ sealed class Desktop : IDisposable {
             Point cursor;
             if(!GetCursorPos(out cursor))throw new InvalidOperationException("A mouse button is pressed and the pointer could not be located; input stopped without replay");
             IntPtr under=WindowFromPoint(cursor);
-            if(under!=IntPtr.Zero && GetAncestor(under,2)==main)
-                throw new InvalidOperationException("A mouse button is pressed on the PhonePort window: someone is using the phone. Input stopped without replay");
+            if(under!=IntPtr.Zero) {
+                uint underPid;GetWindowThreadProcessId(under,out underPid);
+                if(GetAncestor(under,2)==main || underPid==(uint)process.Id)
+                    throw new InvalidOperationException("A mouse button is pressed on the PhonePort window: someone is using the phone. Input stopped without replay");
+            }
         }
         if(PersonHasPhone(GetForegroundWindow()==main,PersonIdleMs()))
             throw new InvalidOperationException("The PhonePort window is in front and the mouse or keyboard was used in the last minute: someone is using the phone. Input stopped without replay");
@@ -191,29 +215,31 @@ sealed class Desktop : IDisposable {
                 var timer=Stopwatch.StartNew();while(GetForegroundWindow()!=main && timer.ElapsedMilliseconds<500)Thread.Sleep(10);
             }
         }
-        Guard(false);
+        Guard(false,false);
     }
-    void Guard(bool keyboard) {
+    void Guard(bool requireFocus,bool checkModifiers) {
         if(background) {
             PersonCheck();
             if(VideoRect()!=rectangle) throw new InvalidOperationException("PhonePort's picture area changed size during input; observe again");
             if(heldMouse!=0 && heldClock.ElapsedMilliseconds>1500) throw new TimeoutException("Held input exceeded 1.5 seconds");
             // Moves and keys reach the phone only while control is on in the receiver.
-            if(keyboard && ReceiverFocus()!=video) throw new InvalidOperationException("Phone control was turned off in PhonePort during input; input stopped without replay");
+            if(requireFocus && ReceiverFocus()!=video) throw new InvalidOperationException("Phone control was turned off in PhonePort during input; input stopped without replay");
             return;
         }
         if(GetForegroundWindow()!=main) throw new InvalidOperationException("Focus changed; input stopped without replay");
         if(VideoRect()!=rectangle) throw new InvalidOperationException("Window moved or resized during input; observe again");
         if(heldMouse!=0 && heldClock.ElapsedMilliseconds>1500) throw new TimeoutException("Held input exceeded 1.5 seconds");
-        if(keyboard) {
+        if(checkModifiers) {
             foreach(int key in new[]{16,17,18,91,92})if((GetAsyncKeyState(key)&0x8000)!=0)throw new InvalidOperationException("A modifier key is held; typing stopped");
-            if(ReceiverFocus()!=video) throw new InvalidOperationException("Click the intended phone text field before typing");
         }
+        if(requireFocus && ReceiverFocus()!=video) throw new InvalidOperationException("Click the intended phone text field before typing");
     }
-    static void Emit(Input input) {
+    void Emit(Input input) {
+        Submitted=true;
         if(SendInput(1,new[]{input},Marshal.SizeOf(typeof(Input)))!=1) throw new Win32Exception(Marshal.GetLastWin32Error(),"Windows did not accept input; outcome unknown, do not replay");
     }
     void Post(uint message,IntPtr wParam,IntPtr lParam) {
+        Submitted=true;
         if(PostMessage(video,message,wParam,lParam))return;
         int code=Marshal.GetLastWin32Error();
         // 5: Windows blocks messages from a normal process to one running as administrator.
@@ -221,7 +247,7 @@ sealed class Desktop : IDisposable {
             :"PhonePort did not accept input; outcome unknown, do not replay");
     }
     void Pointer(uint flags,double x,double y) {
-        Guard(false);Point p=Map(rectangle,width,height,x,y);
+        Guard(false,false);Point p=Map(rectangle,width,height,x,y);
         if(background) {
             last=p;
             // The button word says which button is down, as it does for a real mouse.
@@ -237,28 +263,36 @@ sealed class Desktop : IDisposable {
         input.mouse.flags=flags|0x8000|0x4000;
         Emit(input);
     }
-    internal void Move(double x,double y) { Guard(true);Pointer(MoveFlag,x,y); }
+    internal void Move(double x,double y) { Guard(true,false);Pointer(MoveFlag,x,y); }
     // Moves the phone's pointer with no button so a static screen produces new
     // frames. The receiver forwards moves only while the video has focus.
     internal void Wake() {
         if(!background)SetReceiverFocus(video); // background: Prepare has already done it
-        Guard(true);
+        Guard(true,false);
         Pointer(MoveFlag,width/2.0,height/2.0);Thread.Sleep(60);
         Pointer(MoveFlag,width/2.0+16,height/2.0);
     }
     internal void Down(double x,double y,bool right=false) {
         if(heldMouse!=0)throw new InvalidOperationException("A mouse button is already held");
         Pointer(MoveFlag,x,y);Thread.Sleep(40);
-        heldMouse=right?RightUp:LeftUp;heldClock.Restart();Pointer(right?RightDown:LeftDown,x,y);
+        Pointer(right?RightDown:LeftDown,x,y);
+        heldMouse=right?RightUp:LeftUp;heldClock.Restart();
     }
     internal void Up(double x,double y) {
         if(heldMouse==0)throw new InvalidOperationException("No mouse button is held");
         Pointer(MoveFlag,x,y);Release();
     }
     // This finally is shared by taps, drags and key events and is tested without
-    // sending any desktop input. Release also runs if a press only partly fails.
+    // sending any desktop input. Release also runs if a press only partly fails,
+    // without masking the primary exception.
     internal static void WithRelease(Action press,Action body,Action release) {
-        try { press();body(); } finally { release(); }
+        Exception primary=null;
+        try { press();body(); }
+        catch(Exception e) { primary=e;throw; }
+        finally {
+            try { release(); }
+            catch { if(primary==null)throw; }
+        }
     }
     internal void Tap(double x,double y,bool right=false) {
         WithRelease(()=>Down(x,y,right),()=>Thread.Sleep(80),Release);
@@ -275,7 +309,7 @@ sealed class Desktop : IDisposable {
         },Release);
     }
     void Key(ushort vk,ushort scan,uint flags) {
-        Guard(true);
+        Guard(true,!background);
         if(background) {
             // A character goes as the message a pressed key ends up as. Enter, Tab, Backspace
             // and the arrows go as key down and up, which the receiver maps itself.
@@ -286,13 +320,31 @@ sealed class Desktop : IDisposable {
         var key=new Keyboard{vk=vk,scan=scan,flags=flags};
         WithRelease(()=>{heldKey=key;Emit(new Input{type=1,keyboard=key});},()=>Thread.Sleep(12),ReleaseKey);
     }
+    bool TakesTextInput() {
+        if(takesTextInput.HasValue)return takesTextInput.Value;
+        IntPtr result;
+        if(SendMessageTimeout(video,InputMessage,new IntPtr(3),IntPtr.Zero,0x22,1000,out result)==IntPtr.Zero) {
+            int code=Marshal.GetLastWin32Error();
+            if(code!=0)throw new Win32Exception(code,"PhonePort did not answer; no input was sent");
+            takesTextInput=false;
+        } else takesTextInput=result.ToInt64()==InputReply;
+        return takesTextInput.Value;
+    }
     internal void Type(string text) {
+        bool textCtrl=background && TakesTextInput();
         foreach(char ch in text) {
-            if(ch=='\n')Key(13,0,0);else if(ch=='\t')Key(9,0,0);else Key(0,ch,Unicode);
+            if(ch=='\n' || ch=='\t') {
+                if(textCtrl) { Guard(true,false);Post(InputMessage,new IntPtr(3),new IntPtr((int)ch)); }
+                else Key(ch=='\n'?(ushort)13:(ushort)9,0,0);
+            } else Key(0,ch,Unicode);
             Thread.Sleep(30);
         }
     }
     internal void Press(ushort vk) { Key(vk,0,0); }
+    internal void PressOrShortcut(PhoneKeys.Press press) {
+        if(press.Vk!=0 && (!background || !TakesInput())) { Press(press.Vk);return; }
+        Shortcut(press.Usage,press.Modifiers);
+    }
     // Whether this receiver takes InputMessage. Asked once, with no input in it.
     bool TakesInput() {
         if(takesInput.HasValue)return takesInput.Value;
@@ -307,7 +359,7 @@ sealed class Desktop : IDisposable {
     }
     // A key with modifiers, or a key only PhonePort 1.0.3 names (escape, delete, page up and down).
     internal void Shortcut(byte usage,byte modifiers) {
-        Guard(true);
+        Guard(true,false);
         if(!TakesInput())throw new InvalidOperationException("This PhonePort is older than 1.0.3 and takes no key shortcuts or escape, delete, pageup and pagedown from iosctl; nothing was sent. Update PhonePort.");
         Post(InputMessage,new IntPtr(2),new IntPtr(usage|(modifiers<<8)));
     }
@@ -317,7 +369,7 @@ sealed class Desktop : IDisposable {
     internal bool Home(double x,double y) {
         if(!background && ReceiverFocus()!=video)SetReceiverFocus(video); // background: Prepare has already done it
         if(!TakesInput()) { Tap(x,y,true);return false; }
-        Guard(true);
+        Guard(true,false);
         Post(InputMessage,new IntPtr(1),IntPtr.Zero);
         return true;
     }

@@ -113,7 +113,7 @@ static class Doctor {
         Frames.RequireControl(m,now);
         if(Frames.Flag(m,"control_busy"))return Result("input_busy","Wait for the current input to finish. Inspect the result before starting another batch; do not replay it.");
         if(now-Frames.Number(m,"received_tick_ms")>1000 || now-Frames.Number(m,"decoded_tick_ms")>1000)
-            return Result("idle_image","Use snapshot PATH.png to inspect the retained image. For input or result verification, obtain a fresh shot or use your live desktop tool.");
+            return Result("idle_image","The screen is still, so the last picture is kept. Use snapshot PATH.png to inspect it, or begin an input batch with wake to produce a fresh frame.");
         Frames.Validate(m,pid,now);
         return Result("ready","Use preflight, then observe, act once and verify. Physical input and Home still require a phone check.",true);
     }

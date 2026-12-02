@@ -97,10 +97,10 @@ $Commands = [ordered]@{
     # Help > Rate PhonePort; a self-test logs '[RATING] self-test: no Store call' and opens nothing.
     rate = 40055
 }
-# Refused: Bluetooth (above) and anything that restarts the AirPlay service
-# (rename, restart, decoder, fps, quality, H.265): that path can start the real
-# network listener from a self-test receiver.
-$Refused = @(40001, 40002, 40010, 40011, 40020, 40021, 40022, 40031) + (41001..41005) + (41100..41131) + (40100..40199)
+# Refused: Bluetooth (above), modal dialogs/menus (About 40051, Menu 41009), and anything
+# that restarts the AirPlay service (rename, restart, decoder, fps, quality, H.265): that
+# path can start the real network listener from a self-test receiver.
+$Refused = @(40001, 40002, 40010, 40011, 40020, 40021, 40022, 40031, 40051, 41009) + (41001..41005) + (41100..41131) + (40100..40199)
 
 if (-not ('AwDriver.Native' -as [type])) {
     Add-Type -Namespace AwDriver -Name Native -MemberDefinition @'
@@ -220,11 +220,19 @@ switch ($Command) {
         $Log = Join-Path $AppData 'debug.txt'
         $Settings = Join-Path $AppData 'settings.ini'
         $keepBt = $Rest.Count -ge 2 -and $Rest[1] -eq 'bt'
+        $orphanBackup = Join-Path $Work 'settings.ini.bak'
+        if (Test-Path $orphanBackup) {
+            New-Item -ItemType Directory -Force (Split-Path $Settings) | Out-Null
+            Copy-Item $orphanBackup $Settings -Force
+            Remove-Item $orphanBackup -Force
+            Write-Warning "Restored orphaned settings.ini backup from a prior interrupted launch."
+        }
         # The first packaged run copies %LOCALAPPDATA%\AirWindows\settings.ini, saved phones
         # included. Without 'bt', seed the package's copy without the saved phones first (the
         # receiver then has nothing to carry over); with 'bt', let the receiver copy it.
         $classicSettings = Join-Path $ClassicData 'settings.ini'
         if ($Packaged -and -not (Test-Path $Settings) -and -not $keepBt -and (Test-Path $classicSettings)) {
+            New-Item -ItemType Directory -Force $AppData | Out-Null
             Get-Content $classicSettings -Encoding Unicode | Where-Object { $_ -notmatch '^NativeControl' } |
                 Set-Content $Settings -Encoding Unicode
             "first packaged run: seeded $Settings without the saved phones (the carry-over itself runs only with 'bt')"
@@ -234,61 +242,73 @@ switch ($Command) {
         # The self-test receiver shares settings.ini with the user's real one and
         # saves window placement on close. Back it up; stop restores it.
         $backup = $null
-        if (Test-Path $Settings) { $backup = Join-Path $Work 'settings.ini.bak'; Copy-Item $Settings $backup -Force }
-        # Self-test runs still start Bluetooth control, and with saved phones they
-        # publish the HID service and the user's iPhone binds to this receiver.
-        # Hide the saved phones (NativeControl*) while it reads settings, unless
-        # the second argument is 'bt'. settings.ini is UTF-16LE.
-        if ($backup -and -not $keepBt) {
-            Get-Content $backup -Encoding Unicode | Where-Object { $_ -notmatch '^NativeControl' } |
-                Set-Content $Settings -Encoding Unicode
-        }
-        $offset = if (Test-Path $Log) { (Get-Item $Log).Length } else { 0 }
-        $argList = @()
-        if (-not $NoClip) { $argList += @('--selftest-video', "`"$Clip`"") }
-        $argList += @('--frames', '--selftest-menu', '--exit-after', $seconds)
-        # -KnownFolders: screenshots and recordings go to the user's real Pictures\PhonePort and
-        # Videos\PhonePort. Delete the files the log names afterwards.
-        if (-not $KnownFolders) { $argList += @('--capture-dir', "`"$capture`"") } else { $capture = 'Pictures\PhonePort and Videos\PhonePort (known folders)' }
-        $argList += $ReceiverArgs | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } }
-        # A locked receiver (trial over) shows the unlock panel and plays no clip.
-        $joined = $ReceiverArgs -join ' '
-        $noFrame = $NoFrame -or $NoClip -or $joined -match '--selftest-license\s+(expired|overdue)\b'
-        $launchedAt = Get-Date
-        if ($Packaged) {
-            # The execution alias gives the process package identity; running the exe by
-            # its path would not. uap10:Parameters (--frames) applies to Start menu launches only.
-            $p = Start-Process -FilePath 'phoneport.exe' -ArgumentList $argList -PassThru
-            Start-Sleep -Milliseconds 300
-            if ($p.HasExited -or $p.ProcessName -notin $ReceiverNames) {
-                $p = Get-Process -Name $ReceiverNames -ErrorAction SilentlyContinue | Where-Object { $_.StartTime -ge $launchedAt.AddSeconds(-1) } |
-                    Sort-Object StartTime | Select-Object -Last 1
-                if (-not $p) { if ($backup) { Copy-Item $backup $Settings -Force }; throw 'phoneport.exe alias did not leave a receiver process. Run: log' }
+        $restored = $false
+        if (Test-Path $Settings) { $backup = $orphanBackup; Copy-Item $Settings $backup -Force }
+        try {
+            # Self-test runs still start Bluetooth control, and with saved phones they
+            # publish the HID service and the user's iPhone binds to this receiver.
+            # Hide the saved phones (NativeControl*) while it reads settings, unless
+            # the second argument is 'bt'. settings.ini is UTF-16LE.
+            if ($backup -and -not $keepBt) {
+                Get-Content $backup -Encoding Unicode | Where-Object { $_ -notmatch '^NativeControl' } |
+                    Set-Content $Settings -Encoding Unicode
             }
-            $Exe = $p.Path
-        } else {
-            $p = Start-Process -FilePath $Exe -ArgumentList $argList -PassThru
+            $offset = if (Test-Path $Log) { (Get-Item $Log).Length } else { 0 }
+            $argList = @()
+            if (-not $NoClip) { $argList += @('--selftest-video', "`"$Clip`"") }
+            $argList += @('--frames', '--selftest-menu', '--exit-after', $seconds)
+            # -KnownFolders: screenshots and recordings go to the user's real Pictures\PhonePort and
+            # Videos\PhonePort. Delete the files the log names afterwards.
+            if (-not $KnownFolders) { $argList += @('--capture-dir', "`"$capture`"") } else { $capture = 'Pictures\PhonePort and Videos\PhonePort (known folders)' }
+            $argList += $ReceiverArgs | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } }
+            # A locked receiver (trial over) shows the unlock panel and plays no clip.
+            $joined = $ReceiverArgs -join ' '
+            $noFrame = $NoFrame -or $NoClip -or $joined -match '--selftest-license\s+(expired|overdue)\b'
+            $launchedAt = Get-Date
+            if ($Packaged) {
+                # The execution alias gives the process package identity; running the exe by
+                # its path would not. uap10:Parameters (--frames) applies to Start menu launches only.
+                $p = Start-Process -FilePath 'phoneport.exe' -ArgumentList $argList -PassThru
+                $spawnDeadline = (Get-Date).AddSeconds(5)
+                while ((Get-Date) -lt $spawnDeadline) {
+                    Start-Sleep -Milliseconds 300
+                    if (-not $p.HasExited -and $p.ProcessName -in $ReceiverNames) { break }
+                    $found = Get-Process -Name $ReceiverNames -ErrorAction SilentlyContinue | Where-Object { $_.StartTime -ge $launchedAt.AddSeconds(-2) } |
+                        Sort-Object StartTime | Select-Object -Last 1
+                    if ($found) { $p = $found; break }
+                }
+                if (-not $p -or $p.HasExited -or $p.ProcessName -notin $ReceiverNames) {
+                    throw 'phoneport.exe alias did not leave a receiver process. Run: log'
+                }
+                $Exe = $p.Path
+            } else {
+                $p = Start-Process -FilePath $Exe -ArgumentList $argList -PassThru
+            }
+            $procStart = try { $p.StartTime.ToString('o') } catch { $launchedAt.ToString('o') }
+            $state = [ordered]@{ pid = $p.Id; processName = $p.ProcessName; procStart = $procStart; logOffset = $offset; capture = $capture; settingsBackup = $backup; started = $launchedAt.ToString('o'); exe = $Exe
+                log = $Log; settings = $Settings; packaged = [bool]$Packaged }
+            $state | ConvertTo-Json | Set-Content $StateFile
+            # Ready = window exists and the pipe serves a fresh selftest frame (or, with
+            # no frame expected, the window exists).
+            $deadline = (Get-Date).AddSeconds(20); $meta = $null; $ready = $false
+            while ((Get-Date) -lt $deadline -and -not $ready) {
+                Start-Sleep -Milliseconds 500
+                if ($p.HasExited) { throw "Receiver exited with $($p.ExitCode). Run: log" }
+                if ([AwDriver.Native]::WindowOf([uint32]$p.Id) -eq [IntPtr]::Zero) { continue }
+                # Settings are read before the window exists: put the user's file back
+                # now so a real receiver started meanwhile still sees its phones.
+                if ($backup -and -not $restored) { Copy-Item $backup $Settings -Force; $restored = $true }
+                if ($noFrame) { $ready = $true; break }
+                try { $meta = Invoke-FrameReader $p.Id '-' | ConvertFrom-Json; $ready = $true } catch { $last = $_.Exception.Message }
+            }
+            if (-not $ready) { throw "No fresh frame within 20 s ($last). Run: log" }
+            $bt = if ($keepBt) { 'saved phones kept (bt)' } else { 'saved phones hidden' }
+            $picture = if ($meta) { "$($meta.width)x$($meta.height)" } else { 'none (no frame expected)' }
+            "launched pid=$($p.Id) exe=$Exe picture=$picture capture=$capture exit-after=${seconds}s bluetooth=$bt data=$AppData"
+        } catch {
+            if ($backup -and -not $restored -and (Test-Path $backup)) { Copy-Item $backup $Settings -Force }
+            throw
         }
-        $state = [ordered]@{ pid = $p.Id; logOffset = $offset; capture = $capture; settingsBackup = $backup; started = $launchedAt.ToString('o'); exe = $Exe
-            log = $Log; settings = $Settings; packaged = [bool]$Packaged }
-        $state | ConvertTo-Json | Set-Content $StateFile
-        # Ready = window exists and the pipe serves a fresh selftest frame (or, with
-        # no frame expected, the window exists).
-        $deadline = (Get-Date).AddSeconds(20); $meta = $null; $restored = $false; $ready = $false
-        while ((Get-Date) -lt $deadline -and -not $ready) {
-            Start-Sleep -Milliseconds 500
-            if ($p.HasExited) { if ($backup) { Copy-Item $backup $Settings -Force }; throw "Receiver exited with $($p.ExitCode). Run: log" }
-            if ([AwDriver.Native]::WindowOf([uint32]$p.Id) -eq [IntPtr]::Zero) { continue }
-            # Settings are read before the window exists: put the user's file back
-            # now so a real receiver started meanwhile still sees its phones.
-            if ($backup -and -not $restored) { Copy-Item $backup $Settings -Force; $restored = $true }
-            if ($noFrame) { $ready = $true; break }
-            try { $meta = Invoke-FrameReader $p.Id '-' | ConvertFrom-Json; $ready = $true } catch { $last = $_.Exception.Message }
-        }
-        if (-not $ready) { throw "No fresh frame within 20 s ($last). Run: log" }
-        $bt = if ($keepBt) { 'saved phones kept (bt)' } else { 'saved phones hidden' }
-        $picture = if ($meta) { "$($meta.width)x$($meta.height)" } else { 'none (no frame expected)' }
-        "launched pid=$($p.Id) exe=$Exe picture=$picture capture=$capture exit-after=${seconds}s bluetooth=$bt data=$AppData"
     }
     'datadir' {
         if (-not $Packaged -and (Test-Path $StateFile)) { $state = Get-Content $StateFile -Raw | ConvertFrom-Json; if ($state.log) { Split-Path $state.log; break } }
@@ -297,10 +317,14 @@ switch ($Command) {
     'status' {
         $state = Get-State; $h = Get-LiveWindow $state
         $sb = New-Object Text.StringBuilder 256; [void][AwDriver.Native]::GetWindowTextW($h, $sb, 256)
-        $meta = Invoke-FrameReader $state.pid '-' | ConvertFrom-Json
-        [ordered]@{ pid = $state.pid; title = $sb.ToString(); width = $meta.width; height = $meta.height
-            sequence = $meta.sequence; frame_age_ms = $meta.frame_age_ms; mirror_active = $meta.mirror_active
-            control_ready = $meta.control_ready; source = $meta.source } | ConvertTo-Json
+        try {
+            $meta = Invoke-FrameReader $state.pid '-' | ConvertFrom-Json
+            [ordered]@{ pid = $state.pid; title = $sb.ToString(); frame_available = $true; width = $meta.width; height = $meta.height
+                sequence = $meta.sequence; frame_age_ms = $meta.frame_age_ms; mirror_active = $meta.mirror_active
+                control_ready = $meta.control_ready; source = $meta.source } | ConvertTo-Json
+        } catch {
+            [ordered]@{ pid = $state.pid; title = $sb.ToString(); frame_available = $false; frame_error = $_.Exception.Message } | ConvertTo-Json
+        }
     }
     'frame' {
         if (-not $Rest.Count) { throw 'usage: frame <out.png>' }
@@ -314,17 +338,28 @@ switch ($Command) {
         $state = Get-State; $h = Get-LiveWindow $state
         $out = [IO.Path]::GetFullPath($Rest[0], (Get-Location).Path)
         Add-Type -AssemblyName System.Drawing
-        $r = New-Object AwDriver.Native+RECT; [void][AwDriver.Native]::GetWindowRect($h, [ref]$r)
-        $bmp = New-Object Drawing.Bitmap ($r.Right - $r.Left), ($r.Bottom - $r.Top)
-        $g = [Drawing.Graphics]::FromImage($bmp); $hdc = $g.GetHdc()
-        # 2 = PW_RENDERFULLCONTENT: needed for the Direct3D picture; works while
-        # the window is covered by others, but not while it is minimized.
-        $ok = [AwDriver.Native]::PrintWindow($h, $hdc, 2)
-        $g.ReleaseHdc($hdc); $g.Dispose()
-        if (-not $ok) { $bmp.Dispose(); throw 'PrintWindow failed (window minimized?)' }
-        New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
-        $bmp.Save($out, [Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
-        "ss: $out ($($r.Right - $r.Left)x$($r.Bottom - $r.Top))"
+        $r = New-Object AwDriver.Native+RECT
+        if (-not [AwDriver.Native]::GetWindowRect($h, [ref]$r)) { throw 'GetWindowRect failed' }
+        $w = $r.Right - $r.Left; $hh = $r.Bottom - $r.Top
+        if ($w -le 0 -or $hh -le 0) { throw "Window has empty bounds (${w}x${hh}); minimized?" }
+        $bmp = New-Object Drawing.Bitmap $w, $hh
+        $g = $null; $hdc = [IntPtr]::Zero
+        try {
+            $g = [Drawing.Graphics]::FromImage($bmp)
+            $hdc = $g.GetHdc()
+            # 2 = PW_RENDERFULLCONTENT: needed for the Direct3D picture; works while
+            # the window is covered by others, but not while it is minimized.
+            $ok = [AwDriver.Native]::PrintWindow($h, $hdc, 2)
+            $g.ReleaseHdc($hdc); $hdc = [IntPtr]::Zero
+            if (-not $ok) { throw 'PrintWindow failed (window minimized?)' }
+            New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
+            $bmp.Save($out, [Drawing.Imaging.ImageFormat]::Png)
+        } finally {
+            if ($g -and $hdc -ne [IntPtr]::Zero) { try { $g.ReleaseHdc($hdc) } catch {} }
+            if ($g) { $g.Dispose() }
+            if ($bmp) { $bmp.Dispose() }
+        }
+        "ss: $out (${w}x${hh})"
     }
     'cmd' {
         if (-not $Rest.Count) { "commands: $($Commands.Keys -join ', ') (or a numeric id)"; break }
@@ -357,12 +392,28 @@ switch ($Command) {
         $state = Get-State
         $p = Get-Process -Id $state.pid -ErrorAction SilentlyContinue
         if ($p) {
-            $h = [AwDriver.Native]::WindowOf([uint32]$state.pid)
-            if ($h -ne [IntPtr]::Zero) { [void][AwDriver.Native]::PostMessageW($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }  # WM_CLOSE
-            if (-not $p.WaitForExit(15000)) { Write-Warning "PID $($state.pid) did not close in 15 s; killing"; $p.Kill() }
+            $sameProcess = $p.ProcessName -in $ReceiverNames
+            if ($sameProcess -and $state.procStart) {
+                try {
+                    $expectedStart = [DateTimeOffset]::Parse($state.procStart)
+                    $actualStart = [DateTimeOffset]$p.StartTime
+                    if ([Math]::Abs(($actualStart - $expectedStart).TotalSeconds) -gt 5) { $sameProcess = $false }
+                } catch {}
+            }
+            if ($sameProcess) {
+                $h = [AwDriver.Native]::WindowOf([uint32]$state.pid)
+                if ($h -ne [IntPtr]::Zero) { [void][AwDriver.Native]::PostMessageW($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }  # WM_CLOSE
+                if (-not $p.WaitForExit(15000)) { Write-Warning "PID $($state.pid) did not close in 15 s; killing"; $p.Kill() }
+            } else {
+                Write-Warning "PID $($state.pid) no longer matches the launched receiver (PID reused); not terminating."
+            }
         }
         $Settings = if ($state.settings) { $state.settings } else { Join-Path $ClassicData 'settings.ini' }
-        if ($state.settingsBackup -and (Test-Path $state.settingsBackup)) { Copy-Item $state.settingsBackup $Settings -Force; "settings.ini restored ($Settings)" }
+        if ($state.settingsBackup -and (Test-Path $state.settingsBackup)) {
+            Copy-Item $state.settingsBackup $Settings -Force
+            Remove-Item $state.settingsBackup -Force
+            "settings.ini restored ($Settings)"
+        }
         Get-NewLog $state | Where-Object { $_ -match '\[SELFTEST\] video summary|\[CAPTURE\]|\[RECORD\] saved|ERROR|crash' }
         Remove-Item $StateFile
         "stopped pid=$($state.pid); captures in $($state.capture)"

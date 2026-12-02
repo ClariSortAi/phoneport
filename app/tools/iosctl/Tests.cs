@@ -62,6 +62,9 @@ static class Tests {
         Check(ErrorCode(Rpc(server,"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/list\"}"))==-32601,"unknown MCP method");
         Check(ErrorCode(Rpc(server,"{not json"))==-32700,"MCP parse error");
         Check(ErrorCode(Rpc(server,"[1,2]"))==-32600,"MCP request arrays are refused");
+        Check(ErrorCode(Rpc(server,"{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}"))==-32600,"MCP null id is refused");
+        Check(ErrorCode(Rpc(server,"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\",\"params\":[1]}"))==-32600,"MCP non-object params are refused");
+        Check(ErrorCode(Rpc(server,"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"phoneport_tap\",\"arguments\":[1]}}"))==-32602,"MCP non-object arguments are refused");
         Check(ErrorCode(Rpc(server,"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"phoneport_reboot\"}}"))==-32602,"unknown MCP tool");
         var tools=(object[])Member(Rpc(server,"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}"),"result")["tools"];
         var names=new List<string>();
@@ -74,7 +77,10 @@ static class Tests {
         }
         Check(names.Count==8 && new HashSet<string>(names).Count==8,"eight distinct MCP tools");
         Check(ToolError(server,"phoneport_tap","{\"x\":5}").Contains("Missing argument: y"),"MCP tap without y sends nothing");
+        Check(ToolError(server,"phoneport_tap","{\"x\":5,\"y\":1,\"extra\":true}").Contains("Unknown argument: extra"),"MCP rejects unknown tool arguments");
         Check(ToolError(server,"phoneport_tap","{\"x\":\"5\",\"y\":1}").Contains("must be a number"),"MCP tap refuses text coordinates");
+        Check(ToolError(server,"phoneport_tap","{\"x\":5,\"y\":1,\"wait_ms\":10.5}").Contains("integer"),"MCP rejects non-integer wait_ms");
+        Check(ToolError(server,"phoneport_swipe","{\"x1\":1,\"y1\":1,\"x2\":2,\"y2\":2,\"flick\":\"yes\"}").Contains("boolean"),"MCP rejects non-boolean flick");
         Check(ToolError(server,"phoneport_type","{\"text\":\"snowman \\u2603\"}").Contains("\"\u2603\" cannot be typed"),"MCP type refuses a character the U.S. layout cannot type, and names it, before the receiver is contacted");
         Check(ToolError(server,"phoneport_type","{\"text\":\"\\u0416\"}").Contains("Nothing was typed"),"MCP type refuses Cyrillic and says nothing was typed");
         Check(ToolError(server,"phoneport_type","{\"text\":\"caf\\u00e9 \\u201cok\\u201d\"}").Contains("must not look for a receiver"),"MCP type passes accented letters and curly quotes on to the receiver");
@@ -82,6 +88,7 @@ static class Tests {
         Check(ToolError(server,"phoneport_key","{\"key\":\"cmd+shift+z\"}").Contains("must not look for a receiver"),"MCP key passes a shortcut on to the receiver");
         Check(ToolError(server,"phoneport_swipe","{\"x1\":1,\"y1\":1,\"x2\":2,\"y2\":2,\"duration_ms\":5000}").Contains("duration_ms"),"MCP swipe bounds its duration");
         Check(ToolError(server,"phoneport_batch","{\"commands\":\"tap 1 2; shot x.png\"}").Contains("does not run 'shot'"),"MCP batch refuses file commands");
+        Check(ToolError(server,"phoneport_batch","{\"commands\":\"down 1 2\"}").Contains("matching up"),"MCP batch pre-validates unbalanced down before contacting receiver");
         Check(ToolError(server,"phoneport_screenshot","{\"format\":\"gif\"}").Contains("jpeg or png"),"MCP screenshot refuses an unknown format");
         Check(ToolError(server,"phoneport_screenshot","{}").Contains("must not look for a receiver"),"an MCP tool failure is a result the agent can read, not a protocol error");
         Check(McpServer.Shown(1170,2532,1280)==new Size(591,1280) && McpServer.Shown(100,200,1280)==new Size(100,200),"MCP screenshots shrink to the size limit and never enlarge");
@@ -94,6 +101,10 @@ static class Tests {
         Reject(()=>McpServer.MapBatch("",new Size(100,200),new Size(200,400)),"empty MCP batch");
         string awkward="it's \"quoted\"; ends with a backslash\\";
         Check(new Plan(new List<string[]>{new[]{"type",awkward}}).Commands[0].Args[0]==awkward,"a batch built from words needs no quoting");
+        Check(new Plan("type 'trailing \\\\'").Commands[0].Args[0]=="trailing \\","escaped trailing backslash in quoted command");
+        var fullBatch=new List<string[]> { new[]{"wake"} };for(int i=0;i<64;i++)fullBatch.Add(new[]{"wait","0"});
+        Check(new Plan(fullBatch,true).Commands.Count==65,"MCP injected wake does not reduce 64-command batch cap");
+        Reject(()=>new Plan(fullBatch,false),"user batch stays capped at 64 commands");
         Reject(()=>new Plan(new List<string[]>{new string[0]}),"empty word list");
         Reject(()=>new Plan(new List<string[]>{new[]{"wait","10"},new[]{"wake"}}),"batch rules apply to a batch built from words");
     }
@@ -168,6 +179,8 @@ static class Tests {
         Check(PhoneKeys.Refusal("ok \u0416")=="Text not sent: \"\u0416\" cannot be typed on the iPhone's U.S. keyboard layout.","a refusal names the character, as the receiver's status line does");
         Check(PhoneKeys.Refusal("a\uD83D\uDE00").Contains("\"\uD83D\uDE00\""),"an emoji is named whole");
         Check(PhoneKeys.Refusal("a\u0007").Contains("U+0007"),"an invisible character is named by its code");
+        Check(PhoneKeys.Refusal("a\u200B").Contains("U+200B") && PhoneKeys.Refusal("e\u0301").Contains("U+0301"),"zero-width and combining characters are named by code");
+        Check(PhoneKeys.StrokeEstimate("abc")==3 && PhoneKeys.StrokeEstimate("caf\u00E9")==5,"stroke estimate counts dead-key accents as two strokes");
         Check(PhoneKeys.Refusal(new string('a',PhoneKeys.TypeLimit))==null,"length is checked separately");
         Reject(()=>PhoneKeys.CheckText(new string('a',PhoneKeys.TypeLimit+1),""),"type is still bounded to 1,024 characters");
         Check(Desktop.InputMessage==0x8028 && Desktop.InputReply==0x50503031,"the Home and shortcut message matches the receiver's WM_APP_IOSCTL_INPUT");
@@ -190,6 +203,10 @@ static class Tests {
         Reject(()=>Desktop.WithRelease(()=>{},()=>{throw new Exception("body");},()=>released++),"gesture body failure");
         Reject(()=>Desktop.WithRelease(()=>{throw new Exception("press");},()=>{},()=>released++),"partial press failure");
         Check(released==2,"release executes on both failures");
+        string caughtMsg=null;
+        try { Desktop.WithRelease(()=>{},()=>{throw new InvalidOperationException("primary");},()=>{throw new IOException("cleanup");}); }
+        catch(Exception e) { caughtMsg=e.Message; }
+        Check(caughtMsg=="primary","WithRelease preserves primary exception when cleanup also throws");
         bool competingRejected=false;
         using(var lease=new InputLease(Process.GetCurrentProcess().Id)) {
             var contender=new Thread(()=>{try{using(var competing=new InputLease(Process.GetCurrentProcess().Id)){} }catch(InvalidOperationException){competingRejected=true;}});
@@ -273,8 +290,11 @@ static class Tests {
                 string map=Path.Combine(dir,"targets.json");File.WriteAllText(map,"{\"width\":2,\"height\":2,\"targets\":{\"sample\":[1,1]}}");
                 Check(new Targets(map).Get("sample",frame)[0]==1,"portable target map");
                 Reject(()=>new Targets(map).Get("missing",frame),"unknown target");
+                string badMap=Path.Combine(dir,"bad-targets.json");File.WriteAllText(badMap,"{\"width\":2,\"height\":2,\"targets\":[]}");
+                Reject(()=>new Targets(badMap),"malformed target map rejected with ArgumentException");
+                Check(Vision.Grid(frame.Image,45)!=null,"LockBits grid runs cleanly");
             } finally {
-                foreach(string file in new[]{"phone.png","phone.json","targets.json"})File.Delete(Path.Combine(dir,file));
+                foreach(string file in new[]{"phone.png","phone.json","targets.json","bad-targets.json"})if(File.Exists(Path.Combine(dir,file)))File.Delete(Path.Combine(dir,file));
                 Directory.Delete(dir); // only our now-empty unique test directory
             }
         }

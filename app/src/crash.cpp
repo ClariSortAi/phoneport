@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <dbghelp.h>
+#include <objbase.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -27,11 +29,13 @@ std::atomic<bool> g_handling{false};
 bool g_interactive = true;
 // Fixed at install time: a failing process should allocate as little as it can.
 wchar_t g_directory[MAX_PATH] = L"";
+wchar_t g_appDataDir[MAX_PATH] = L"";
 
 struct Report {
     EXCEPTION_POINTERS* exception;
     DWORD threadId;
     const char* reason;
+    HANDLE started;
 };
 
 // Paths go into the log as UTF-8, so a profile folder outside ASCII does not cut the line short.
@@ -64,11 +68,12 @@ void DescribeAddress(const void* address, char* text, size_t size) {
 // dialog must not pump messages for the windows of a thread that has failed.
 DWORD WINAPI WriteReport(LPVOID parameter) {
     const Report& report = *static_cast<const Report*>(parameter);
+    if (report.started) SetEvent(report.started);
     SYSTEMTIME now;
     GetLocalTime(&now);
-    wchar_t path[MAX_PATH];
-    swprintf_s(path, L"%ls\\PhonePort-%hs-%04d%02d%02d-%02d%02d%02d.dmp", g_directory, APP_VERSION_STRING,
-               now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+    wchar_t path[MAX_PATH] = L"";
+    _snwprintf_s(path, ARRAYSIZE(path), _TRUNCATE, L"%ls\\PhonePort-%hs-%04d%02d%02d-%02d%02d%02d.dmp", g_directory,
+                 APP_VERSION_STRING, now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
 
     bool written = false;
     HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -99,23 +104,27 @@ DWORD WINAPI WriteReport(LPVOID parameter) {
     applog::Emergency(line);
 
     if (g_interactive) {
-        wchar_t text[900];
+        const wchar_t* openFolder = written ? g_directory : g_appDataDir;
+        wchar_t text[900] = L"";
         if (written) {
-            swprintf_s(text,
-                       L"PhonePort has stopped working.\n\n"
-                       L"A crash report was saved in:\n%ls\n\n"
-                       L"Start PhonePort again to continue. If this keeps happening, send the newest .dmp file "
-                       L"from that folder, together with debug.txt from the folder above it, when you report the "
-                       L"problem.\n\nOpen the folder now?",
-                       g_directory);
+            _snwprintf_s(text, ARRAYSIZE(text), _TRUNCATE,
+                         L"PhonePort has stopped working.\n\n"
+                         L"A crash report was saved in:\n%ls\n\n"
+                         L"Start PhonePort again to continue. If this keeps happening, send the newest .dmp file "
+                         L"from that folder, together with debug.txt from the folder above it, when you report the "
+                         L"problem.\n\nOpen the folder now?",
+                         g_directory);
         } else {
-            swprintf_s(text,
-                       L"PhonePort has stopped working, and a crash report could not be saved.\n\n"
-                       L"Start PhonePort again to continue. The log is in:\n%ls\n\nOpen that folder now?",
-                       AppDataDir().c_str());
+            _snwprintf_s(text, ARRAYSIZE(text), _TRUNCATE,
+                         L"PhonePort has stopped working, and a crash report could not be saved.\n\n"
+                         L"Start PhonePort again to continue. The log is in:\n%ls\n\nOpen that folder now?",
+                         g_appDataDir);
         }
-        if (MessageBoxW(nullptr, text, L"PhonePort", MB_YESNO | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST) == IDYES) {
-            ShellExecuteW(nullptr, L"open", written ? g_directory : AppDataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (MessageBoxW(nullptr, text, L"PhonePort", MB_YESNO | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST) == IDYES &&
+            openFolder[0] != L'\0') {
+            const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            ShellExecuteW(nullptr, L"open", openFolder, nullptr, nullptr, SW_SHOWNORMAL);
+            if (SUCCEEDED(hr)) CoUninitialize();
         }
     }
     return 0;
@@ -126,12 +135,30 @@ void Handle(EXCEPTION_POINTERS* exception, const char* reason) {
         // Another thread is already reporting; a second failure adds nothing.
         Sleep(INFINITE);
     }
-    Report report{exception, GetCurrentThreadId(), reason};
+    HANDLE started = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    Report report{exception, GetCurrentThreadId(), reason, started};
     HANDLE thread = CreateThread(nullptr, 0, WriteReport, &report, 0, nullptr);
     if (thread) {
-        WaitForSingleObject(thread, g_interactive ? INFINITE : 30000);
+        // If this thread crashed while holding the Windows loader lock, the helper
+        // thread blocks in LdrInitializeThunk and never signals `started`. Bound that
+        // wait so the process does not hang invisibly forever.
+        const bool entered = !started || WaitForSingleObject(started, 5000) == WAIT_OBJECT_0;
+        if (entered) {
+            WaitForSingleObject(thread, g_interactive ? INFINITE : 25000);
+        } else {
+            char fallback[512];
+            snprintf(fallback, sizeof(fallback), "[CRASH] %s on thread %lu (report thread blocked, likely loader lock)",
+                     reason, report.threadId);
+            applog::Emergency(fallback);
+        }
         CloseHandle(thread);
+    } else {
+        char fallback[512];
+        snprintf(fallback, sizeof(fallback), "[CRASH] %s on thread %lu (could not start report thread, error %lu)",
+                 reason, report.threadId, GetLastError());
+        applog::Emergency(fallback);
     }
+    if (started) CloseHandle(started);
 }
 
 LONG WINAPI OnUnhandledException(EXCEPTION_POINTERS* exception) {
@@ -141,7 +168,17 @@ LONG WINAPI OnUnhandledException(EXCEPTION_POINTERS* exception) {
 }
 
 [[noreturn]] void Fail(const char* reason) {
-    Handle(nullptr, reason);
+    CONTEXT context{};
+    RtlCaptureContext(&context);
+    EXCEPTION_RECORD record{};
+    record.ExceptionCode = 0xE0000001u;
+#if defined(_M_AMD64)
+    record.ExceptionAddress = reinterpret_cast<PVOID>(context.Rip);
+#elif defined(_M_ARM64)
+    record.ExceptionAddress = reinterpret_cast<PVOID>(context.Pc);
+#endif
+    EXCEPTION_POINTERS pointers{&record, &context};
+    Handle(&pointers, reason);
     TerminateProcess(GetCurrentProcess(), 3);
     for (;;) Sleep(INFINITE);
 }
@@ -180,7 +217,11 @@ void RemoveOldReports() {
 
 void Install(bool interactive) {
     g_interactive = interactive;
-    const std::wstring directory = AppDataDir() + L"\\crashes";
+    const std::wstring appData = AppDataDir();
+    if (appData.size() < ARRAYSIZE(g_appDataDir)) {
+        wcscpy_s(g_appDataDir, appData.c_str());
+    }
+    const std::wstring directory = appData + L"\\crashes";
     if (directory.size() >= ARRAYSIZE(g_directory) - 64) {
         LOGW("[CRASH] report folder path is too long; crash reports are off");
         return;

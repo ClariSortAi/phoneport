@@ -39,6 +39,8 @@ public:
     // Submit and SubmitText do this themselves; this is for a caller that checks State() first.
     void NoteIgnored(ControlKind kind);
     void RejectInput(const std::string& message);
+    // Reports a pre-submission text refusal without disarming focus or dropping queued input.
+    void NotifyInputError(const std::string& message);
     NativeControlState State() const;
 private:
     struct Impl;

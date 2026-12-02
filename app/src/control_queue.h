@@ -40,9 +40,9 @@ struct ControlAction {
 // (a dead accent is two), and each keystroke is a press and a release report.
 constexpr size_t kTextLimit = 4096;
 // Budget per keystroke for a text job's deadline. BLE was seen at about 10 to 16 reports
-// a second; 200 ms covers two reports at the slow end, so a long paste is not cut off
-// half typed. Focus loss still drops it at once.
-constexpr uint64_t kTextMsPerStroke = 200;
+// a second plus inter-report pacing (~224 ms per 2-report keystroke at the slow end);
+// 320 ms covers slow links so a long paste is not cut off half typed. Focus loss still drops it at once.
+constexpr uint64_t kTextMsPerStroke = 320;
 // Keystrokes per chunk. Each chunk takes a fresh two-second backend lease, and eight
 // reports fit in it at the slow end, as four ASCII characters always did.
 constexpr size_t kChunkStrokes = 4;
@@ -56,10 +56,11 @@ inline size_t TextChars(std::string_view utf8) { return keys::DecodeUtf8(utf8).s
 // send path and reads only atomics, allowing focus loss to invalidate an action.
 class ControlQueue {
 public:
-    enum class Failure { None, Capacity, Expired };
+    enum class Failure { None, QueueFull, TextLimit, Expired };
     void Focus(bool enabled) {
         armed_.store(false);
         epoch_.fetch_add(1);
+        lastDiscarded_ = actions_.size();
         actions_.clear();
         textChars_=0;failure_=Failure::None;
         armed_.store(enabled);
@@ -67,31 +68,39 @@ public:
     bool Armed() const { return armed_.load(); }
     bool Push(ControlAction action, uint64_t now) {
         if (!Armed()) return false;
-        // A text job's deadline grows with its keystrokes, never less than 30 s.
-        const auto textDeadline=[now](size_t strokes){return now+std::max<uint64_t>(30000,kTextMsPerStroke*strokes);};
-        action.epoch = epoch_.load(); action.deadline = now+2000;
+        size_t queuedTextStrokes = 0;
+        for (const auto& queued : actions_) {
+            if (queued.kind == ControlKind::Text) queuedTextStrokes += queued.strokes;
+        }
+        // A text job's deadline grows with all queued keystrokes ahead of and inside it, never less than 30 s.
+        const auto textDeadline=[now](size_t totalStrokes){return now+std::max<uint64_t>(30000,kTextMsPerStroke*totalStrokes);};
+        const uint64_t aheadBudget = kTextMsPerStroke * queuedTextStrokes;
+        action.epoch = epoch_.load();
+        action.deadline = now + 2000 + aheadBudget;
         if(action.kind==ControlKind::Text){
             if(action.text.empty())action.text.assign(1,char(action.key));
             const size_t chars=TextChars(action.text);
-            if(textChars_+chars>kTextLimit){Focus(false);failure_=Failure::Capacity;return false;}
+            if(textChars_+chars>kTextLimit){Focus(false);failure_=Failure::TextLimit;return false;}
             textChars_+=chars;
             action.strokes=TextStrokes(action.text);
+            const size_t totalStrokes = queuedTextStrokes + action.strokes;
             if(!actions_.empty() && actions_.back().kind==ControlKind::Text){
                 auto& back=actions_.back();back.text+=action.text;back.strokes+=action.strokes;
-                back.deadline=std::max(back.deadline,textDeadline(back.strokes));return true;
+                back.deadline=std::max(back.deadline,textDeadline(totalStrokes));return true;
             }
-            action.deadline=textDeadline(action.strokes);
+            action.deadline=textDeadline(totalStrokes);
         }
-        // ponytail: a swipe takes ~0.5 s over BLE, so more than two pending in one
-        // direction would pass the 2 s deadline and stop control. Extra wheel steps
-        // are dropped instead; a fast flick scrolls less rather than disconnecting.
+        // ponytail: a swipe takes ~0.5-1 s over BLE, so more than two pending total
+        // (even alternating directions) would pass the deadline and stop control.
         if((action.kind==ControlKind::ScrollUp || action.kind==ControlKind::ScrollDown) &&
-           std::count_if(actions_.begin(),actions_.end(),[&](const ControlAction& queued){return queued.kind==action.kind;})>=2)
+           std::count_if(actions_.begin(),actions_.end(),[](const ControlAction& queued){
+               return queued.kind==ControlKind::ScrollUp || queued.kind==ControlKind::ScrollDown;
+           })>=2)
             return true;
         if (action.kind == ControlKind::Point && !actions_.empty() && actions_.back().kind == ControlKind::Point)
             actions_.back() = action;
         else {
-            if (actions_.size() >= 32) { Focus(false);failure_=Failure::Capacity; return false; }
+            if (actions_.size() >= 32) { Focus(false);failure_=Failure::QueueFull; return false; }
             actions_.push_back(action);
         }
         return true;
@@ -104,36 +113,48 @@ public:
         Focus(false);return true;
     }
     std::optional<ControlAction> Pop(uint64_t now) {
-        if (actions_.empty()) return {};
-        auto value = actions_.front();
-        if (!Valid(value,now)) { Focus(false);failure_=Failure::Expired; return {}; }
-        if(value.kind==ControlKind::Text){
-            // Short chunks retain the original job deadline and ordering. Each
-            // chunk acquires a fresh backend action lease, never an input replay.
-            // A chunk ends on a character boundary and holds at most kChunkStrokes
-            // keystrokes, but always at least one character.
-            const auto& whole=actions_.front().text;
-            size_t bytes=0,strokes=0,chars=0;
-            while(bytes<whole.size()){
-                const size_t length=std::min(keys::Utf8Length(static_cast<unsigned char>(whole[bytes])),whole.size()-bytes);
-                const size_t cost=std::max<size_t>(1,keys::StrokeCount(keys::DecodeUtf8(std::string_view(whole).substr(bytes,length)).front()));
-                if(chars>0 && strokes+cost>kChunkStrokes)break;
-                bytes+=length;strokes+=cost;++chars;
+        while (!actions_.empty()) {
+            auto value = actions_.front();
+            if (!Valid(value,now)) {
+                // Drop an expired hover move silently instead of killing control after a long paste.
+                if (value.kind == ControlKind::Point && Armed() && value.epoch == epoch_.load()) {
+                    actions_.pop_front();
+                    continue;
+                }
+                Focus(false);failure_=Failure::Expired; return {};
             }
-            value.text.resize(bytes);value.strokes=strokes;textChars_-=std::min(textChars_,chars);
-            auto& front=actions_.front();front.strokes-=std::min(front.strokes,strokes);
-            if(whole.size()>bytes)front.text.erase(0,bytes);
-            else actions_.pop_front();
-        } else actions_.pop_front();
-        return value;
+            if(value.kind==ControlKind::Text){
+                // Short chunks retain the original job deadline and ordering. Each
+                // chunk acquires a fresh backend action lease, never an input replay.
+                // A chunk ends on a character boundary and holds at most kChunkStrokes
+                // keystrokes, but always at least one character.
+                const auto& whole=actions_.front().text;
+                size_t bytes=0,strokes=0,chars=0;
+                while(bytes<whole.size()){
+                    size_t next=bytes;
+                    const char32_t ch=keys::NextUtf8(whole,next);
+                    const size_t cost=std::max<size_t>(1,keys::StrokeCount(ch));
+                    if(chars>0 && strokes+cost>kChunkStrokes)break;
+                    bytes=next;strokes+=cost;++chars;
+                }
+                value.text.resize(bytes);value.strokes=strokes;textChars_-=std::min(textChars_,chars);
+                auto& front=actions_.front();front.strokes-=std::min(front.strokes,strokes);
+                if(whole.size()>bytes)front.text.erase(0,bytes);
+                else actions_.pop_front();
+            } else actions_.pop_front();
+            return value;
+        }
+        return {};
     }
     size_t Size() const { return actions_.size(); }
+    size_t LastDiscarded() const { return lastDiscarded_; }
     Failure LastFailure()const{return failure_;}
 private:
     std::atomic<uint64_t> epoch_{1};
     std::atomic<bool> armed_{false};
     std::deque<ControlAction> actions_;
     size_t textChars_=0;
+    size_t lastDiscarded_=0;
     Failure failure_=Failure::None;
 };
 
@@ -223,6 +244,10 @@ inline std::string PlainInputFailure(std::string_view raw) {
         return "The iPhone's Bluetooth dropped, so the last input may not have arrived. Click the mirror once it is back.";
     if (raw == "Notification timeout; outcome unknown, do not replay" || raw == "Notification failed; outcome unknown, do not replay")
         return "The iPhone did not confirm the last input, so it may not have arrived. Check the phone, then click the mirror.";
+    if (raw == "Complete Windows/iPhone pairing first")
+        return "Finish pairing this PC in Settings > Bluetooth on your iPhone, then choose the phone again.";
+    if (raw == "Cannot inspect subscribed peer" || raw == "Select one unambiguous keyboard/mouse subscriber by fingerprint")
+        return "That iPhone is no longer connected over Bluetooth. Choose your phone again once it reconnects.";
     if (!raw.empty() && raw.back() == '.') return std::string(raw);
     return "Bluetooth control stopped because of a problem. Details are in the log. Click the mirror to try again.";
 }

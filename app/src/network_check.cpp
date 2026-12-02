@@ -27,8 +27,12 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <cwctype>
 #include <map>
+#include <mutex>
+#include <thread>
+#include <tuple>
 
 #include "log.h"
 
@@ -42,6 +46,27 @@ constexpr long kDomain = NET_FW_PROFILE2_DOMAIN, kPrivate = NET_FW_PROFILE2_PRIV
 std::wstring Lower(std::wstring text) {
     std::transform(text.begin(), text.end(), text.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
     return text;
+}
+
+bool SameTextOrdinal(const std::wstring& a, const std::wstring& b) {
+    return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+}
+
+bool HasTokenOrdinal(const wchar_t* list, const wchar_t* token) {
+    if (!list || !*list) return true;
+    const std::wstring text(list);
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t next = text.find(L',', pos);
+        if (next == std::wstring::npos) next = text.size();
+        size_t start = pos, end = next;
+        while (start < end && iswspace(text[start])) ++start;
+        while (end > start && iswspace(text[end - 1])) --end;
+        if (SameTextOrdinal(text.substr(start, end - start), token)) return true;
+        if (next == text.size()) break;
+        pos = next + 1;
+    }
+    return false;
 }
 
 const wchar_t* CategoryName(Category category) {
@@ -67,12 +92,14 @@ long ProfileOf(Category category) {
 }
 
 // A failure is logged when it first happens or changes, not on every poll.
+std::mutex g_reportMutex;
+std::wstring g_networkFailure, g_firewallFailure;
 void Report(std::wstring& last, const std::wstring& now) {
+    std::lock_guard<std::mutex> lock(g_reportMutex);
     if (now == last) return;
     last = now;
     if (!now.empty()) LOGW("[NET] %ls", now.c_str());
 }
-std::wstring g_networkFailure, g_firewallFailure;
 
 std::wstring Hex(HRESULT hr) {
     wchar_t text[16];
@@ -85,7 +112,7 @@ std::wstring Hex(HRESULT hr) {
 // unidentified Public networks but no iPhone can reach. Tunnels, PPP and virtual adapters
 // (VPNs such as WireGuard or Tailscale) are left out too: their type is not the user's to
 // change for AirPlay. Keyed by "{GUID}" in lower case; the value is true for Wi-Fi.
-std::map<std::wstring, bool> CandidateAdapters() {
+std::optional<std::map<std::wstring, bool>> CandidateAdapters() {
     std::map<std::wstring, bool> result;
     ULONG size = 16 * 1024;
     std::vector<unsigned char> buffer(size);
@@ -99,7 +126,7 @@ std::map<std::wstring, bool> CandidateAdapters() {
     }
     if (rc != NO_ERROR) {
         Report(g_networkFailure, L"GetAdaptersAddresses failed (error " + std::to_wstring(rc) + L"); network type unknown");
-        return result;
+        return std::nullopt;
     }
     for (auto* adapter = addresses; adapter; adapter = adapter->Next) {
         if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
@@ -109,8 +136,10 @@ std::map<std::wstring, bool> CandidateAdapters() {
         }
         bool usable = false;
         for (auto* unicast = adapter->FirstUnicastAddress; unicast && !usable; unicast = unicast->Next) {
+            if (!unicast->Address.lpSockaddr || unicast->Address.lpSockaddr->sa_family != AF_INET) continue;
             const auto* ipv4 = reinterpret_cast<const sockaddr_in*>(unicast->Address.lpSockaddr);
-            usable = (ntohl(ipv4->sin_addr.s_addr) & 0xFFFF0000u) != 0xA9FE0000u;  // not 169.254.x.x
+            const uint32_t host = ntohl(ipv4->sin_addr.s_addr);
+            usable = host != 0 && (host & 0xFFFF0000u) != 0xA9FE0000u;  // not 0.0.0.0 or 169.254.x.x
         }
         if (!usable || !adapter->AdapterName) {
             continue;
@@ -125,9 +154,10 @@ std::map<std::wstring, bool> CandidateAdapters() {
 struct Firewall {
     bool ok = false;
     long allowTcp = 0, allowUdp = 0, blockTcp = 0, blockUdp = 0;
-    long off = 0;       // profiles with the firewall turned off
-    long blockAll = 0;  // profiles set to block all inbound traffic
-    int rules = 0;      // rules that name this executable or package
+    long off = 0;           // profiles with the firewall turned off
+    long blockAll = 0;      // profiles set to block all inbound traffic
+    long defaultAllow = 0;  // profiles whose default inbound action is Allow
+    int rules = 0;          // rules that name this executable or package
 };
 
 std::wstring Expand(const std::wstring& path) {
@@ -146,12 +176,17 @@ Firewall ReadFirewall(const std::wstring& executable, const std::wstring& packag
     }
     for (long profile : {kDomain, kPrivate, kPublic}) {
         VARIANT_BOOL on = VARIANT_TRUE, blockAll = VARIANT_FALSE;
+        NET_FW_ACTION defaultAction = NET_FW_ACTION_BLOCK;
         if (SUCCEEDED(policy->get_FirewallEnabled(static_cast<NET_FW_PROFILE_TYPE2>(profile), &on)) && on == VARIANT_FALSE) {
             firewall.off |= profile;
         }
         if (SUCCEEDED(policy->get_BlockAllInboundTraffic(static_cast<NET_FW_PROFILE_TYPE2>(profile), &blockAll)) &&
             blockAll != VARIANT_FALSE) {
             firewall.blockAll |= profile;
+        }
+        if (SUCCEEDED(policy->get_DefaultInboundAction(static_cast<NET_FW_PROFILE_TYPE2>(profile), &defaultAction)) &&
+            defaultAction == NET_FW_ACTION_ALLOW) {
+            firewall.defaultAllow |= profile;
         }
     }
     ComPtr<INetFwRules> rules;
@@ -164,7 +199,6 @@ Firewall ReadFirewall(const std::wstring& executable, const std::wstring& packag
         Report(g_firewallFailure, L"Windows Firewall rules cannot be read (" + Hex(hr) + L"); the network notice stays conditional");
         return firewall;
     }
-    const std::wstring exe = Lower(executable);
     for (;;) {
         VARIANT item;
         VariantInit(&item);
@@ -179,16 +213,18 @@ Firewall ReadFirewall(const std::wstring& executable, const std::wstring& packag
         if (FAILED(rule->get_Enabled(&enabled)) || enabled == VARIANT_FALSE) continue;
         if (FAILED(rule->get_Direction(&direction)) || direction != NET_FW_RULE_DIR_IN) continue;
         bool mine = false;
-        BSTR application = nullptr;
-        if (SUCCEEDED(rule->get_ApplicationName(&application)) && application) {
-            mine = Lower(Expand(application)) == exe;
-            SysFreeString(application);
+        if (!executable.empty()) {
+            BSTR application = nullptr;
+            if (SUCCEEDED(rule->get_ApplicationName(&application)) && application) {
+                mine = SameTextOrdinal(Expand(application), executable);
+                SysFreeString(application);
+            }
         }
         if (!mine && !packageSid.empty()) {
             ComPtr<INetFwRule3> rule3;
             BSTR package = nullptr;
             if (SUCCEEDED(rule.As(&rule3)) && SUCCEEDED(rule3->get_LocalAppPackageId(&package)) && package) {
-                mine = _wcsicmp(package, packageSid.c_str()) == 0;
+                mine = SameTextOrdinal(package, packageSid);
                 SysFreeString(package);
             }
         }
@@ -196,17 +232,34 @@ Firewall ReadFirewall(const std::wstring& executable, const std::wstring& packag
         ++firewall.rules;
         NET_FW_ACTION action = NET_FW_ACTION_BLOCK;
         long profiles = 0, protocol = NET_FW_IP_PROTOCOL_ANY;
-        BSTR ports = nullptr;
-        rule->get_Action(&action);
-        rule->get_Profiles(&profiles);
-        rule->get_Protocol(&protocol);
+        if (FAILED(rule->get_Action(&action)) || FAILED(rule->get_Profiles(&profiles)) || FAILED(rule->get_Protocol(&protocol))) {
+            continue;
+        }
         // AirPlay listens on ports Windows picks, so only a rule for every port counts.
+        BSTR ports = nullptr;
         bool allPorts = true;
         if (SUCCEEDED(rule->get_LocalPorts(&ports)) && ports) {
             allPorts = SysStringLen(ports) == 0 || wcscmp(ports, L"*") == 0;
             SysFreeString(ports);
         }
         if (!allPorts) continue;
+        if (action == NET_FW_ACTION_ALLOW) {
+            // An allow rule scoped only to a remote VPN/specific IP does not let a LAN iPhone in.
+            BSTR remote = nullptr;
+            bool remoteOk = true;
+            if (SUCCEEDED(rule->get_RemoteAddresses(&remote)) && remote) {
+                remoteOk = SysStringLen(remote) == 0 || HasTokenOrdinal(remote, L"*") || HasTokenOrdinal(remote, L"LocalSubnet");
+                SysFreeString(remote);
+            }
+            BSTR iface = nullptr;
+            bool ifaceOk = true;
+            if (SUCCEEDED(rule->get_InterfaceTypes(&iface)) && iface) {
+                ifaceOk = SysStringLen(iface) == 0 || HasTokenOrdinal(iface, L"All") || HasTokenOrdinal(iface, L"Lan") ||
+                          HasTokenOrdinal(iface, L"Wireless");
+                SysFreeString(iface);
+            }
+            if (!remoteOk || !ifaceOk) continue;
+        }
         const bool tcp = protocol == NET_FW_IP_PROTOCOL_ANY || protocol == NET_FW_IP_PROTOCOL_TCP;
         const bool udp = protocol == NET_FW_IP_PROTOCOL_ANY || protocol == NET_FW_IP_PROTOCOL_UDP;
         if (action == NET_FW_ACTION_ALLOW) {
@@ -227,9 +280,18 @@ Inbound InboundFor(const Firewall& firewall, Category category) {
     const long profile = ProfileOf(category);
     if (firewall.off & profile) return Inbound::Allowed;
     if (firewall.blockAll & profile) return Inbound::Blocked;
-    // A block rule wins over an allow rule.
+    // A block rule wins over an allow rule or default-allow policy.
     if ((firewall.blockTcp | firewall.blockUdp) & profile) return Inbound::Blocked;
+    if (firewall.defaultAllow & profile) return Inbound::Allowed;
     return (firewall.allowTcp & profile) && (firewall.allowUdp & profile) ? Inbound::Allowed : Inbound::Blocked;
+}
+
+bool SameNetworks(const Result& a, const Result& b) {
+    if (a.networks.size() != b.networks.size()) return false;
+    for (size_t i = 0; i < a.networks.size(); ++i) {
+        if (a.networks[i].name != b.networks[i].name || a.networks[i].category != b.networks[i].category) return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -269,7 +331,10 @@ Advice Advise(const Result& result) {
         (network.wifi ? wifi : wired) = true;
     }
     advice.firewallReady = result.firewallKnown && allAllowed;
-    advice.settingsUri = wifi ? L"ms-settings:network-wifi" : wired ? L"ms-settings:network-ethernet" : L"ms-settings:network-status";
+    advice.settingsUri = (wifi && wired) ? L"ms-settings:network-status"
+                         : wifi          ? L"ms-settings:network-wifi"
+                         : wired         ? L"ms-settings:network-ethernet"
+                                         : L"ms-settings:network-status";
     if (advice.names.empty()) return advice;
     advice.notice = result.firewallKnown && !anyAllowed && allFlaggedBlocked ? Notice::Hard : Notice::Conditional;
     return advice;
@@ -278,6 +343,9 @@ Advice Advise(const Result& result) {
 Result Read(const std::wstring& executable, const std::wstring& packageSid, bool readFirewall, const Result& previous) {
     Result result;
     const auto adapters = CandidateAdapters();
+    if (!adapters) {
+        return result;
+    }
     ComPtr<INetworkListManager> manager;
     HRESULT hr = CoCreateInstance(__uuidof(NetworkListManager), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&manager));
     if (FAILED(hr)) {
@@ -309,8 +377,8 @@ Result Read(const std::wstring& executable, const std::wstring& packageSid, bool
             if (FAILED(connection->GetAdapterId(&adapter))) continue;
             wchar_t text[64];
             if (!StringFromGUID2(adapter, text, ARRAYSIZE(text))) continue;
-            const auto found = adapters.find(Lower(text));
-            if (found != adapters.end()) {
+            const auto found = adapters->find(Lower(text));
+            if (found != adapters->end()) {
                 candidate = true;
                 wifi = wifi || found->second;
             }
@@ -329,7 +397,12 @@ Result Read(const std::wstring& executable, const std::wstring& packageSid, bool
         entry.wifi = wifi;
         result.networks.push_back(entry);
     }
-    std::sort(result.networks.begin(), result.networks.end(), [](const Network& a, const Network& b) { return a.name < b.name; });
+    std::sort(result.networks.begin(), result.networks.end(), [](const Network& a, const Network& b) {
+        return std::tie(a.name, a.category, a.wifi) < std::tie(b.name, b.category, b.wifi);
+    });
+    if (result.networks.empty()) {
+        return result;
+    }
     if (readFirewall) {
         const Firewall firewall = ReadFirewall(executable, packageSid);
         result.firewallKnown = firewall.ok;
@@ -372,6 +445,94 @@ Result Simulate(Result real, const std::wstring& value) {
         }
     }
     return real;
+}
+
+struct Monitor::Impl {
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::thread worker;
+    std::wstring executable;
+    std::wstring packageSid;
+    std::function<void()> onResult;
+    bool stopping = false;
+    bool pending = false;
+    bool pendingFirewall = false;
+    Result lastRead;
+    std::optional<Result> latest;
+
+    void Loop() {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        for (;;) {
+            bool readFirewall = false;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                wake.wait(lock, [&] { return stopping || pending; });
+                if (stopping) break;
+                pending = false;
+                readFirewall = pendingFirewall;
+                pendingFirewall = false;
+            }
+            Result now = Read(executable, packageSid, readFirewall, lastRead);
+            if (!readFirewall && !SameNetworks(now, lastRead)) {
+                now = Read(executable, packageSid, true, lastRead);
+            }
+            lastRead = now;
+            std::function<void()> notify;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (stopping) break;
+                latest = std::move(now);
+                notify = onResult;
+            }
+            if (notify) notify();
+        }
+        if (SUCCEEDED(hr)) CoUninitialize();
+    }
+};
+
+Monitor::Monitor() : impl_(std::make_unique<Impl>()) {}
+Monitor::~Monitor() { Stop(); }
+
+void Monitor::Start(std::wstring executable, std::wstring packageSid, std::function<void()> onResult) {
+    Impl& s = *impl_;
+    if (s.worker.joinable()) return;
+    s.executable = std::move(executable);
+    s.packageSid = std::move(packageSid);
+    s.onResult = std::move(onResult);
+    s.stopping = false;
+    s.worker = std::thread([&s] { s.Loop(); });
+}
+
+void Monitor::Trigger(bool readFirewall) {
+    Impl& s = *impl_;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (s.stopping) return;
+        s.pending = true;
+        s.pendingFirewall = s.pendingFirewall || readFirewall;
+    }
+    s.wake.notify_one();
+}
+
+std::optional<Result> Monitor::Take() {
+    Impl& s = *impl_;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    std::optional<Result> out = std::move(s.latest);
+    s.latest.reset();
+    return out;
+}
+
+void Monitor::Stop() {
+    Impl& s = *impl_;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.stopping = true;
+        s.onResult = nullptr;
+    }
+    s.wake.notify_one();
+    if (s.worker.joinable()) {
+        s.worker.join();
+    }
 }
 
 }  // namespace network_check

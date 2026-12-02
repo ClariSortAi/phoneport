@@ -8,14 +8,16 @@
 template<class Key>
 class PeerHidStates {
 public:
-    // Both return true when the selected phone wrote, so its input in progress must stop.
+    // Return true only when the selected phone entered suspend or left report mode,
+    // so active input must stop. Waking (suspended == false) or normal report mode
+    // (mode == 1) must never cancel input.
     bool Suspend(const Key& peer, bool suspended, const Key& selected) {
         states_[peer].suspended = suspended;
-        return peer == selected;
+        return !selected.empty() && peer == selected && suspended;
     }
     bool SetProtocol(const Key& peer, uint8_t mode, const Key& selected) {
         states_[peer].protocol = mode;
-        return peer == selected;
+        return !selected.empty() && peer == selected && mode != 1;
     }
     bool Suspended(const Key& peer) const {
         const auto found = states_.find(peer);
