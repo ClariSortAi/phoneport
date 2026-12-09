@@ -69,7 +69,9 @@ iosctl --list
 
 `iosctl --list` prints one JSON line per receiver. Record the `pid` of the intended one as `$receiverPid`; take it again after any restart.
 
-Keep the window visible. It has one button row: the phone button (pair, choose a phone, disconnect), Home, Screenshot, Record, Full screen and Menu, with a status bar at the bottom. A first launch also opens a setup guide beside the picture that ticks off the steps below as they happen. During the trial the status bar shows the days left, and Menu > Help > Buy PhonePort… opens the Store's purchase dialog. When the trial has ended, a panel asks the user to buy; mirroring and Bluetooth control stay off until they do.
+Keep the window visible. It has one button row: the phone button (pair, choose a phone, disconnect), Home, Screenshot, Record, Full screen and Menu, with a status bar at the bottom. A first launch also opens a setup guide beside the picture that ticks off the steps below as they happen. During the trial the status bar shows the days left, and Menu > Help > Buy PhonePort… opens the Store's purchase dialog. When the trial has ended, a panel says so and asks the user to buy, with a **Buy in Microsoft Store** button and a **Questions? Open PhonePort support** link. Mirroring and Bluetooth control stay off until they buy. While PhonePort runs as administrator, the panel has no Buy button and the menu no Buy item, because the Microsoft Store does not sell to an app running as administrator; the panel tells the user to start PhonePort without administrator rights.
+
+From 1.0.5, `iosctl --doctor`, the `status` command and the MCP tool `phoneport_status` report the licence state as `license`: `full` (bought), `trial`, `trial_ended`, `no_store_licence` (not a Store copy) or `unknown` (an older receiver, or no Store answer yet). For a trial with known days they add `trial_days_left` and `license_note`, one line with the days left and where the Buy item is. Tell the user these facts as the tool returns them. Do not add prices, offers or other sales wording. When `license` is `trial_ended`, stop sending input and tell the user what the result's `next` says: the trial has ended, mirroring and control are off until PhonePort is bought, and where to buy. See [the licence fields](app/tools/iosctl/README.md#licence-state).
 
 The Store install brings Windows Firewall rules for private and domain networks. If PhonePort reports a Public network, ask the user to set that network to Private in Windows Settings (the guide's **Open network settings** button opens the page). Keep the receiver and agent in the same normal Windows user session.
 
@@ -112,6 +114,8 @@ Select the intended phone explicitly if several appear. PhonePort does not check
 ## 6. Check input and set up Home
 
 Click a harmless visible Settings row inside the phone picture. Confirm that it opens. Click a search field, type `Bluetooth` and check the exact text. Click another Windows application and confirm that typing returns to the PC. No separate Enable step or Escape sequence is required.
+
+From 1.0.5, after the phone has been controlled for the first time, the status bar shows **Phone connected. Open the agent quick start.** once, for 20 seconds, when PhonePort is the front window. It is not an error. Clicking it opens the support page; it opens nothing by itself.
 
 Check Home: open an app, click **Home** in the PhonePort toolbar and verify the Home Screen appears. From 1.0.3 it sends Command+H and needs no setup on the phone. A receiver older than 1.0.3 sends Button 2 instead; for it, open **AssistiveTouch > Pointer Devices > Devices > your PC > Customize Additional Buttons** on the phone, click **Home** in PhonePort and assign the detected **Button 2** to **Home**.
 
@@ -174,7 +178,7 @@ Clicking another application returns control to Windows. Disconnect or closing P
 
 ## Troubleshooting
 
-Start with `iosctl --doctor`. It sends no input and reports the next setup step and the receiver's `data_folder`. Exit `0` means software prerequisites are ready; exit `2` means action is needed. With multiple receivers, inspect one explicitly with `--doctor --pid PID`. Help > PhonePort support in the app opens the support page.
+Start with `iosctl --doctor`. It sends no input and reports the next setup step and the receiver's `data_folder`. Exit `0` means software prerequisites are ready; exit `2` means action is needed. With multiple receivers, inspect one explicitly with `--doctor --pid PID`. Help > PhonePort support in the app opens the support page. From 1.0.5 the setup guide also has a **Get help with this step** link beside the adapter warning, the network warning and the current Mirror, Pair and Choose your phone steps; each opens the support page at that step when clicked. The address carries the PhonePort version and the step's name.
 
 An idle screen can exceed the normal one-second image limit. `iosctl --pid PID 'snapshot ".local\idle.png"'` saves its retained picture and reports its age. Use this only for inspection, never as proof of a click or permission to act. Obtain a fresh `shot` or use a permitted live desktop observation for input and verification.
 
@@ -182,7 +186,7 @@ An idle screen can exceed the normal one-second image limit. `iosctl --pid PID '
 |---|---|
 | Store page does not open | Open https://apps.microsoft.com/detail/9N62X9J9KVT8 in a browser and install from there |
 | `phoneport` or `iosctl` not found after install | Open a new terminal; then check that both are on in Settings > Apps > Advanced app settings > App execution aliases |
-| Trial ended panel | The user buys PhonePort from the panel or Help > Buy PhonePort…; mirroring resumes without a restart |
+| Trial ended panel, or `license` is `trial_ended` | Stop sending input. Tell the user what the tool's `next` says. The user buys PhonePort from the panel or Help > Buy PhonePort…; mirroring resumes without a restart. While PhonePort runs as administrator the Buy item is hidden: the user starts PhonePort without administrator rights first |
 | Receiver missing from Screen Mirroring | Check the network type (Private), VPN/guest isolation and that the phone is on the same network |
 | Adapter cannot act as a keyboard and mouse | Check adapter/driver support for the BLE peripheral role |
 | PC missing from Bluetooth discovery | Reopen the 120-second Pair Bluetooth window |
@@ -194,7 +198,7 @@ An idle screen can exceed the normal one-second image limit. `iosctl --pid PID '
 | User's first click does nothing on the phone | Known issue: the first click focuses the window. Click again |
 | `Windows denied focus` from `iosctl` | Only with `--foreground` or `--keep-focus`, or an `iosctl` from before 1.0.2. Drop the option, or ask the user to click PhonePort. No press was sent |
 | `PhonePort is minimized` from `iosctl` | Ask the user to restore the PhonePort window; it can stay behind other windows. No press was sent |
-| `someone is using the phone` from `iosctl` | The user has PhonePort in front and is using the PC. Stop and ask the user; input is accepted again once another window is in front |
+| `someone is using the phone` from `iosctl` | The user used the PhonePort window moments ago, or during your input. The refusal says how many seconds remain. Wait, look at the phone again, then continue. Ask the user only if it keeps happening. The user sets the wait under Receiver > Agent wait after my input; input is accepted at once when another window is in front |
 | Clicks miss | Recalculate picture bounds, DPI scale and overlay positions |
 | Typing stops or goes elsewhere | Restore the intended field and video focus, then inspect before continuing |
 | Home opens the PC menu | Use the toolbar Home button; right-click Home needs the Button 2 mapping |
@@ -205,7 +209,7 @@ An idle screen can exceed the normal one-second image limit. `iosctl --pid PID '
 
 These notes apply only to a PC that already runs a ZIP build from before 1.0.0. New installs use the Microsoft Store.
 
-- 0.3.1-rc.5 and earlier use the old name: `AirWindowsNative.exe`, `Start-AirWindows.cmd`, an `AirWindows` folder. Start it with `Start-AirWindows.cmd`; run it again to turn on frame access in a running receiver. Use `iosctl.exe` from the same folder (`.\iosctl.exe` instead of `iosctl`). Its release notes and files are on the [0.3.1-rc.5 release page](https://github.com/ClariSortAi/airwindows/releases/tag/v0.3.1-rc.5).
+- 0.3.1-rc.5 and earlier use the old name: `AirWindowsNative.exe`, `Start-AirWindows.cmd`, an `AirWindows` folder. Start it with `Start-AirWindows.cmd`; run it again to turn on frame access in a running receiver. Use `iosctl.exe` from the same folder (`.\iosctl.exe` instead of `iosctl`). Its release notes, source archive and checksums are on the [0.3.1-rc.5 release page]; its Windows ZIP is no longer offered there(https://github.com/ClariSortAi/airwindows/releases/tag/v0.3.1-rc.5).
 - ZIP and source builds keep settings and the log in `%LOCALAPPDATA%\AirWindows`; `iosctl --doctor` prints it as `data_folder`. The first start of the Store install copies `settings.ini` from there, so paired phones carry over.
 - In 0.3.1-rc.5 and earlier, mirroring a different phone closes Bluetooth control: click Pair Bluetooth and select that phone again.
 - 0.3.1-rc.4 and earlier have Pair Bluetooth, a phone selector, Connect, Disconnect and Home controls instead of the phone button, a menu bar, no setup guide and no adapter check (`BLE peripheral role is unavailable` in the status line). A running 0.3.1-rc.4 receiver without `--frames` must be restarted, which interrupts Screen Mirroring.

@@ -26,6 +26,9 @@ struct Settings {
     bool alwaysOnTop = false;
     bool allowH265 = true;
     bool muteSound = false;                  // View > Mute iPhone sound: the PC's speakers only, not recordings
+    // Receiver > Agent wait after my input: how long after the person's last mouse or keyboard
+    // use of the PhonePort window, with it in front, iosctl's scripted input stands back. 0 is off.
+    int agentWaitSeconds = 10;
     std::string macAddress;                 // "aa:bb:cc:dd:ee:ff"; AirPlay device id
     std::string controlPhone;                // BLE peer fingerprint of the phone last controlled
     std::string controlSender;               // matching AirPlay sender fingerprint
@@ -36,6 +39,8 @@ struct Settings {
     // First-run setup guide: closed at least once, and the phone controlled at least once.
     bool setupGuideSeen = false;
     bool setupControlled = false;
+    // The one-time "Phone connected. Open the agent quick start." status bar link was on screen.
+    bool connectedLinkShown = false;
     // The one-time line pointing to Help > Rate PhonePort… (rating.h): mirror sessions with
     // Bluetooth control used so far, and whether the line has been shown.
     int rateControlSessions = 0;

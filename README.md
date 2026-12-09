@@ -1,5 +1,7 @@
 # PhonePort
 
+**[Get PhonePort from the Microsoft Store](https://apps.microsoft.com/detail/9N62X9J9KVT8?cid=github)**
+
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/jasontr)
 
 Mirror your iPhone on Windows, then click and type in the mirrored screen using the PC's mouse and keyboard.

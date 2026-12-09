@@ -9,6 +9,9 @@ namespace {
 constexpr wchar_t kGuideClass[] = L"AirWindowsGuide";
 constexpr int kSteps = 5;
 constexpr int kCloseButton = 1, kPairButton = 2, kDoneButton = 3, kNetworkButton = 4, kPhoneButton = 10;
+constexpr int kHelpButton = 20;  // one per Guide::Help place, in order
+constexpr int kHelpPlaces = static_cast<int>(Guide::Help::Count);
+constexpr wchar_t kHelpLabel[] = L"Get help with this step";
 
 struct TextBlock {
     RECT rect;
@@ -44,6 +47,7 @@ struct Guide::Impl {
     HWND window = nullptr;
     HWND closeButton = nullptr, pairButton = nullptr, doneButton = nullptr, networkButton = nullptr;
     HWND phoneButtons[Guide::kMaxPhones] = {};
+    HWND helpButtons[kHelpPlaces] = {};  // support links; none when commands.firstHelp is 0
     Guide::Commands commands;
     GuideState state;
     HFONT text = nullptr, bold = nullptr, title = nullptr, icons = nullptr;
@@ -59,6 +63,16 @@ struct Guide::Impl {
 
     void Place(HWND button, int x, int y, int width, int height) {
         buttons.push_back({button, x, y, width, height});
+    }
+
+    // Queues the support link for `place` under what is already at `y`. Returns the height used.
+    int PlaceHelp(Guide::Help place, int x, int y, int width) {
+        HWND button = helpButtons[static_cast<int>(place)];
+        if (!button) {
+            return 0;
+        }
+        Place(button, x, y + Dip(4), std::min(width, Dip(220)), Dip(28));
+        return Dip(4) + Dip(28);
     }
 
     void ApplyButtons() {
@@ -111,6 +125,11 @@ struct Guide::Impl {
             buttons.clear();
             for (HWND button : {pairButton, doneButton, networkButton, phoneButtons[0], phoneButtons[1], phoneButtons[2]}) {
                 ShowWindow(button, SW_HIDE);
+            }
+            for (HWND button : helpButtons) {
+                if (button) {
+                    ShowWindow(button, SW_HIDE);
+                }
             }
             RECT client{};
             GetClientRect(window, &client);
@@ -202,7 +221,8 @@ struct Guide::Impl {
                     // Known from launch, so it shows before the user gets as far as pairing.
                     if (!state.adapterProblem.empty()) {
                         y -= Dip(4);
-                        y += Add(dc, state.adapterProblem, text, ui::kWarn, margin, y, fullWidth) + Dip(14);
+                        y += Add(dc, state.adapterProblem, text, ui::kWarn, margin, y, fullWidth);
+                        y += PlaceHelp(Guide::Help::Adapter, margin, y, fullWidth) + Dip(14);
                     }
                 }
                 const bool isCurrent = i == current;
@@ -222,6 +242,7 @@ struct Guide::Impl {
                         height += Dip(10);
                         Place(networkButton, textLeft, top + height, std::min(textWidth, Dip(220)), buttonHeight);
                         height += buttonHeight;
+                        height += PlaceHelp(Guide::Help::Network, textLeft, top + height, textWidth);
                     }
                 } else if (isCurrent) {
                     height += Dip(6);
@@ -231,6 +252,7 @@ struct Guide::Impl {
                         height += Dip(10);
                         Place(networkButton, textLeft, top + height, std::min(textWidth, Dip(220)), buttonHeight);
                         height += buttonHeight;
+                        height += PlaceHelp(Guide::Help::Network, textLeft, top + height, textWidth);
                     } else if (i == 2) {
                         if (!state.bluetoothStatus.empty()) {
                             height += Dip(8);
@@ -240,6 +262,9 @@ struct Guide::Impl {
                         height += Dip(10);
                         Place(pairButton, textLeft, top + height, std::min(textWidth, Dip(170)), buttonHeight);
                         height += buttonHeight;
+                        height += PlaceHelp(Guide::Help::Pair, textLeft, top + height, textWidth);
+                    } else if (i == 1) {
+                        height += PlaceHelp(Guide::Help::Mirror, textLeft, top + height, textWidth);
                     } else if (i == 3 && !state.chosen) {
                         for (size_t phone = 0; phone < state.phones.size() && phone < Guide::kMaxPhones; ++phone) {
                             height += Dip(8);
@@ -252,6 +277,9 @@ struct Guide::Impl {
                             height += Add(dc, L"More paired phones are listed in the phone button's menu above.", text,
                                           ui::kTextFaint, textLeft, top + height, textWidth);
                         }
+                    }
+                    if (i == 3) {
+                        height += PlaceHelp(Guide::Help::ChoosePhone, textLeft, top + height, textWidth);
                     }
                 }
                 y = top + std::max(height, badge) + Dip(16);
@@ -355,6 +383,9 @@ struct Guide::Impl {
         } else if (item.hwndItem == networkButton) {
             look.kind = ui::ButtonKind::Accent;
             look.glyph = ui::kGlyphSettings;
+        } else if (std::find(std::begin(helpButtons), std::end(helpButtons), item.hwndItem) != std::end(helpButtons)) {
+            look.kind = ui::ButtonKind::Subtle;  // a link to the support page
+            look.alignLeft = true;
         } else if (item.hwndItem == doneButton) {
             const bool all = std::all_of(std::begin(done), std::end(done), [](bool step) { return step; });
             look.kind = all ? ui::ButtonKind::Accent : ui::ButtonKind::Plain;
@@ -426,6 +457,8 @@ struct Guide::Impl {
                 command = self->commands.close;
             } else if (id >= kPhoneButton && id < kPhoneButton + Guide::kMaxPhones) {
                 command = self->commands.firstPhone + (id - kPhoneButton);
+            } else if (id >= kHelpButton && id < kHelpButton + kHelpPlaces && self->commands.firstHelp) {
+                command = self->commands.firstHelp + (id - kHelpButton);
             }
             if (command) {
                 SendMessageW(GetParent(window), WM_COMMAND, MAKEWPARAM(command, BN_CLICKED), 0);
@@ -473,6 +506,11 @@ bool Guide::Create(HWND parent, HINSTANCE instance, const Commands& commands) {
     s.networkButton = button(L"Open network settings", kNetworkButton);
     for (int i = 0; i < kMaxPhones; ++i) {
         s.phoneButtons[i] = button(L"", kPhoneButton + i);
+    }
+    if (commands.firstHelp) {
+        for (int i = 0; i < kHelpPlaces; ++i) {
+            s.helpButtons[i] = button(kHelpLabel, kHelpButton + i);
+        }
     }
     ShowWindow(s.closeButton, SW_SHOWNA);
     return true;

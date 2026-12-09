@@ -198,6 +198,7 @@ void Settings::Load() {
     alwaysOnTop = ReadInt(path, L"AlwaysOnTop", 0) != 0;
     allowH265 = ReadInt(path, L"AllowH265", 1) != 0;
     muteSound = ReadInt(path, L"MuteSound", 0) != 0;
+    agentWaitSeconds = std::clamp(ReadInt(path, L"AgentWaitSeconds", 10), 0, 3600);
     macAddress = WideToUtf8(ReadString(path, L"MacAddress", L""));
     if (!ValidMacAddress(macAddress)) {
         macAddress.clear();
@@ -214,6 +215,7 @@ void Settings::Load() {
     windowMaximized = ReadInt(path, L"WindowMaximized", 0) != 0;
     setupGuideSeen = ReadInt(path, L"SetupGuideSeen", 0) != 0;
     setupControlled = ReadInt(path, L"SetupControlled", 0) != 0;
+    connectedLinkShown = ReadInt(path, L"ConnectedLinkShown", 0) != 0;
     rateControlSessions = std::clamp(ReadInt(path, L"RateControlSessions", 0), 0, 1000);
     rateNudgeShown = ReadInt(path, L"RateNudgeShown", 0) != 0;
 }
@@ -244,6 +246,7 @@ void Settings::Save() const {
     line(L"AlwaysOnTop", alwaysOnTop ? L"1" : L"0");
     line(L"AllowH265", allowH265 ? L"1" : L"0");
     line(L"MuteSound", muteSound ? L"1" : L"0");
+    line(L"AgentWaitSeconds", std::to_wstring(agentWaitSeconds));
     line(L"MacAddress", Utf8ToWide(macAddress));
     line(L"NativeControlPhone", Utf8ToWide(controlPhone));
     line(L"NativeControlSender", Utf8ToWide(controlSender));
@@ -255,6 +258,7 @@ void Settings::Save() const {
     line(L"WindowMaximized", windowMaximized ? L"1" : L"0");
     line(L"SetupGuideSeen", setupGuideSeen ? L"1" : L"0");
     line(L"SetupControlled", setupControlled ? L"1" : L"0");
+    line(L"ConnectedLinkShown", connectedLinkShown ? L"1" : L"0");
     line(L"RateControlSessions", std::to_wstring(rateControlSessions));
     line(L"RateNudgeShown", rateNudgeShown ? L"1" : L"0");
 

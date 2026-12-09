@@ -1,8 +1,33 @@
 # Changelog
 
+## 1.0.5 (not released)
+
+Run on 2026-12-06 and 2026-12-08 on an iPhone 11 with this version's program files in a test package, before it went to the Store. Seen there: the new icon in the title bar and on the taskbar. With no Bluetooth adapter in the PC, the status bar and the setup guide said so and showed their help links. `iosctl --doctor`, `status` and `phoneport_status` reported the version and `license`. With the adapter back, the saved phone reconnected and mirrored, and an agent's tap, Home and typed text reached the phone. After a click on the PhonePort window, `iosctl` was refused with the seconds left (10, then 8) and accepted 12 seconds later, with the wait at its default of 10 seconds. The "Phone connected" line showed once in the status bar. Not tried on a phone: opening a help link, the other wait settings, the trial-ended results and the rating line. The other changes below had software checks only.
+
+- You choose how long an agent waits after you use the phone yourself. Receiver > Agent wait after my input offers Off, 3 seconds, 10 seconds, 30 seconds and 1 minute. The default is 10 seconds. Before, the wait was fixed at one minute.
+- The wait counts from your last click or key in the PhonePort window. Before, it counted from any mouse or keyboard use of the PC while PhonePort was the front window, so an agent stayed locked out for as long as you worked in another program with PhonePort left in front.
+- A refused `iosctl` or MCP input says how many seconds remain. The guidance to agent hosts now says to wait, look at the phone again and continue, and to ask the user only if it keeps happening. Before, it told the agent to stop and ask.
+- A click or key in the PhonePort window still stops a running batch at once, with the wait set to Off too. Clicking another window still hands the phone back at once.
+- `iosctl` asks the receiver for both numbers with the private message `WM_APP + 40`, wParam 4, which sends no input. With a receiver older than 1.0.5 it keeps the one-minute rule.
+- The setting is saved as `AgentWaitSeconds` in `settings.ini`.
+- `iosctl --doctor`, the `status` command and the MCP tool `phoneport_status` report PhonePort's licence state as `license`: `full`, `trial`, `trial_ended`, `no_store_licence` or `unknown`. For a trial whose days are known they also give `trial_days_left` and `license_note`, one line with the days left and where the Buy item is.
+- Once the trial has ended, the `next` of those results and of every MCP tool failure says that the trial has ended, that mirroring and control are off until PhonePort is bought, and where the Buy item is. It takes the place of setup advice. A refusal of a tool's arguments keeps its own `next`.
+- PhonePort hides its Buy item while it runs as administrator, because the Microsoft Store does not sell to an app running as administrator. Its answer to `iosctl` says so. The licence line and the trial-ended `next` then say that the Buy item is hidden, and that to buy, the person starts PhonePort without administrator rights.
+- `iosctl` asks for the licence state with the private message `WM_APP + 40`, wParam 5, which sends no input and takes no focus. The answer has `0x5050304C` in its high 32 bits; [the iosctl guide](tools/iosctl/README.md#mcp-server) lists the other bits. A receiver older than 1.0.5 answers 0, which reads as `unknown`.
+- The one-time rating line in the status bar waits until the PhonePort window is the front window. Before, it could run its 15 seconds while another window was in front, where it could go unseen.
+- Links to the support page, each beside the step it helps with: on the trial-ended panel, on the idle screen's network card, and in the setup guide beside the adapter warning, the network warning and the current Mirror your iPhone, Pair Bluetooth and Choose your phone steps. A link opens only when you click it. Nothing opens by itself.
+- Each link, and Help > PhonePort support, opens the support page with the app version and one fixed step name in the address: `?v=<version>&s=<step>#<step>`. The address carries nothing else. Before, Help > PhonePort support opened the page without them.
+- After the phone has been controlled from the PC, the status bar shows "Phone connected. Open the agent quick start." once, for 20 seconds. It waits until PhonePort is the front window and nothing more important is on the line. Clicking the line opens the support page at its section. A PhonePort that has already controlled a phone shows it once after the update.
+- The line is saved as shown with `ConnectedLinkShown` in `settings.ini`.
+- New self-test command 41203: with `--selftest-menu`, it makes the "Phone connected" line due in that run. Nothing is saved.
+- `LicenseCheck` also covers the licence answer (`iosctl_reply.h`) and the support page addresses (`help_link.h`).
+- New icon: a phone rising out of a gold ring on a dark graphite tile. It replaces the blue tile with a phone, a pointer and two arcs. The window, the taskbar, the Start menu and the Store package all use it. Windows can keep showing the old icon for a while after the update, until it refreshes its icon cache.
+
 ## 1.0.4 (2026-12-02)
 
-Software checks only; not yet tried on a physical iPhone.
+Run on 2026-12-03 on an iPhone 11 with this version's program files, before it went to the Store. Seen there: the saved phone reconnected and mirrored, the MCP server started with no console window, a character PhonePort cannot type left phone control on, and Ctrl+[ and Ctrl+] changed a line's indent in Notes. The number pad shortcuts were not tried on a phone. The other changes below had software checks only.
+
+This paragraph was written on 2026-12-06. The copy of this file inside the 1.0.4 package says "Software checks only; not yet tried on a physical iPhone", which was true when that copy was written.
 
 - `iosctl` and `iosctl --mcp` now start cleanly when launched without a console window (for example, `DETACHED_PROCESS` spawns by GUI MCP hosts). Previously `Console.OutputEncoding` threw an `IOException` on startup before handling any command or JSON-RPC message.
 - `PhonePort-1.0.4-source.zip` now includes all headers in `native-ble-prototype/` (fixing the missing `key_strokes.h` in 1.0.3) and `check-package.py` verifies them.

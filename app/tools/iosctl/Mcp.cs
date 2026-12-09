@@ -40,7 +40,7 @@ sealed class McpServer {
         (foreground
             ?"Each input brings the PhonePort window to the front for a moment. If the user is working in another window, Windows refuses and no input is sent: ask the user to click the PhonePort window. "
             :"Input goes to the PhonePort window in the background: the window does not need to be in front, and the PC's pointer and keyboard are not used, so the user can keep working. "+
-             "If a result says someone is using the phone, the user has taken it: the PhonePort window is in front and they are using the PC. Stop and ask before continuing. ")+
+             "If a result says someone is using the phone, the user touched the PhonePort window moments ago or during your input. The result says how many seconds to wait: wait, take a new screenshot because the screen may have changed, then continue. Ask the user only if it keeps happening. ")+
         "Ask the user before a step that sends a message, pays, deletes something or changes a setting. "+
         "After a tool error, call phoneport_status for the next setup step. Phone pictures can hold private information: keep them in this session.";
     }
@@ -167,7 +167,7 @@ sealed class McpServer {
         var duration=Field("integer","Length of the drag in milliseconds. Default 400, or 180 with flick.");duration["minimum"]=50;duration["maximum"]=900;
         return new List<object>{
             Tool("phoneport_status","PhonePort status",
-                "Report whether PhonePort is running, the iPhone is mirroring and Bluetooth control is ready, with the next setup step when it is not. Sends no input and takes no focus. Call it first, and after any tool error.",
+                "Report whether PhonePort is running, the iPhone is mirroring and Bluetooth control is ready, with the next setup step when it is not, and the licence state (license: full, trial, trial_ended, no_store_licence or unknown). Sends no input and takes no focus. Call it first, and after any tool error.",
                 true,new Dictionary<string,object>()),
             Tool("phoneport_screenshot","iPhone screenshot",
                 "Return the mirrored iPhone's current picture. Sends no input and takes no focus. The result gives the picture's width and height; x and y in every other tool are pixels in this full picture, with 0,0 at the top left. "+
@@ -338,7 +338,16 @@ sealed class McpServer {
             return Act(name,a);
         }
         catch(ArgumentException e) { Log(name+" refused: "+e.Message);return Fail(e.Message,"Fix the arguments and call again. Nothing was sent to the phone."); }
-        catch(Exception e) { Log(name+" failed before any input: "+e.Message);return Fail(e.Message,"Nothing was sent to the phone. Call phoneport_status for the next setup step."); }
+        catch(Exception e) { Log(name+" failed before any input: "+e.Message);return Fail(e.Message,FailureNext(Licence())); }
+    }
+    // The next step after a failure that sent nothing: setup advice, unless the trial has ended.
+    internal static string FailureNext(LicenseState licence) {
+        return "Nothing was sent to the phone. "+(licence.Ended?licence.EndedNext():"Call phoneport_status for the next setup step.");
+    }
+    // The receiver's licence state, or unknown when no single receiver can be asked.
+    LicenseState Licence() {
+        try { return Desktop.AskLicense(Resolve()); }
+        catch(Exception e) { Log("licence not checked: "+e.Message);return LicenseState.Unknown; }
     }
     object Status() {
         var printed=new StringWriter();TextWriter saved=Console.Out;
@@ -349,7 +358,9 @@ sealed class McpServer {
         string code=Convert.ToString(report["code"]);
         bool usable=code=="ready" || code=="idle_image";
         report.Remove("command");
-        report["next"]=Next(code,Convert.ToString(report["next"]));
+        // Once the trial has ended, --doctor's next already says so; keep it.
+        object licence;
+        if(!report.TryGetValue("license",out licence) || Convert.ToString(licence)!="trial_ended")report["next"]=Next(code,Convert.ToString(report["next"]));
         report["ready"]=usable;
         report["ready_for_input"]=usable;
         report["server"]="phoneport "+Version();
@@ -393,12 +404,17 @@ sealed class McpServer {
         }
     }
     string Advice(int pid,string error,bool submitted) {
+        // An ended trial keeps mirroring and control off, so no other advice applies.
+        var licence=Desktop.AskLicense(pid);
+        if(licence.Ended)
+            return (submitted?"Part of the input may have reached the phone before it stopped: read the picture first. ":"Nothing was sent. ")+licence.EndedNext();
         if(error.IndexOf("denied focus",StringComparison.OrdinalIgnoreCase)>=0 || error.IndexOf("Focus changed",StringComparison.OrdinalIgnoreCase)>=0)
             return (submitted?"Part of the input may have reached the phone before focus was lost: read the picture first. ":"")+
                 "Windows kept another window in front, so input stopped. Ask the user to click the PhonePort window, then act again.";
         if(error.IndexOf("someone is using the phone",StringComparison.OrdinalIgnoreCase)>=0)
             return (submitted?"Part of the input may have reached the phone before it stopped: read the picture first. ":"Nothing was sent. ")+
-                "The user has the PhonePort window in front and is using the PC, so input stood back. Stop and ask the user before continuing. Input is accepted again once another window is in front, or a minute after the user stops.";
+                "The user is using the PhonePort window, so input stood back. Wait the seconds the error names (a few seconds if it names none), take a new screenshot because the screen may have changed, then continue. "+
+                "Ask the user only if this keeps happening. The user sets the wait in PhonePort's menu: Receiver > Agent wait after my input.";
         if(error.IndexOf("is minimized",StringComparison.OrdinalIgnoreCase)>=0 || error.IndexOf("is hidden",StringComparison.OrdinalIgnoreCase)>=0)
             return (submitted?"Part of the input may have reached the phone before it stopped: read the picture first. ":"Nothing was sent. ")+
                 "Ask the user to restore the PhonePort window. It can stay behind other windows; it only must not be minimized or hidden.";
@@ -490,7 +506,8 @@ sealed class McpServer {
         } catch(Exception e) {
             Log("no picture after "+name+": "+e.Message);
             info["picture_error"]=e.Message;
-            info["next"]="Input was sent, but no picture could be read afterwards. Do not repeat the action. Call phoneport_status.";
+            var licence=Desktop.AskLicense(pid);
+            info["next"]="Input was sent, but no picture could be read afterwards. Do not repeat the action. "+(licence.Ended?licence.EndedNext():"Call phoneport_status.");
             return Result(true,info,null,null);
         }
     }

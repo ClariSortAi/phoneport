@@ -7,6 +7,7 @@
 //                         window are not used, so the person at the PC keeps working.
 //   foreground            real mouse and keyboard events while PhonePort is in front.
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
@@ -75,6 +76,8 @@ sealed class Desktop : IDisposable {
     bool armed;
     Point last;
     readonly Stopwatch heldClock=new Stopwatch();
+    // Background only: runs from the moment this batch was let through.
+    readonly Stopwatch batchClock=new Stopwatch();
     internal string RestoreWarning;
     internal bool Submitted { get; private set; }
     internal bool Holding { get { return heldMouse!=0; } }
@@ -152,13 +155,59 @@ sealed class Desktop : IDisposable {
         if(!AttachThreadInput(self,thread,true))throw new InvalidOperationException("Could not reach the receiver's input queue; no press was sent");
         try { SetFocus(target); } finally { AttachThreadInput(self,thread,false); }
     }
-    // How long after the person's last mouse or keyboard use, with PhonePort in front, the
-    // phone still counts as theirs. People pause to read between taps, so this is generous.
+    // A receiver older than 1.0.5 cannot say when the person last used its window. For it the
+    // phone counts as the person's for a minute after any mouse or keyboard use of the PC, with
+    // PhonePort in front.
     internal const int PersonHoldMs=60000;
     // Pure rule, covered by the self-test: PhonePort is the front window and the person used
-    // the mouse or keyboard within the hold time. Background input sends no real input
-    // events, so the idle clock measures only the person.
-    internal static bool PersonHasPhone(bool phonePortInFront,long idleMs) { return phonePortInFront && idleMs>=0 && idleMs<PersonHoldMs; }
+    // it within the wait time. Background input sends no real input events, so the idle clock
+    // measures only the person.
+    internal static bool PersonHasPhone(bool phonePortInFront,long idleMs,int waitMs=PersonHoldMs) { return phonePortInFront && idleMs>=0 && idleMs<waitMs; }
+    // From 1.0.5 PhonePort keeps both numbers itself: the wait its owner chose (Receiver > Agent
+    // wait after my input) and the time since their last real mouse or keyboard input to its
+    // window. InputMessage with wParam 4 asks; main.cpp has the layout of the answer.
+    internal const long PersonReply=0x5050000000000000L;
+    internal const long NoPersonInput=0xFFFFFFFFL;
+    // False for an answer that is not one (an older receiver answers 0). idleMs is -1 when the
+    // person has not used the window in this run.
+    internal static bool ParsePerson(long reply,out long idleMs,out int waitMs) {
+        idleMs=-1;waitMs=0;
+        if((reply&unchecked((long)0xFFFF000000000000UL))!=PersonReply)return false;
+        long idle=reply&0xFFFFFFFFL;
+        idleMs=idle==NoPersonInput?-1:idle;
+        waitMs=(int)Math.Min(3600L,(reply>>32)&0xFFFFL)*1000;
+        return true;
+    }
+    // The person used the window after this batch began: they have taken the phone, whatever
+    // the wait is set to. The same clock difference decides it on both sides of the start.
+    internal static bool PersonTookPhone(long idleMs,long batchMs) { return idleMs>=0 && idleMs<batchMs; }
+    bool AskPerson(out long idleMs,out int waitMs) {
+        idleMs=-1;waitMs=0;
+        IntPtr result;
+        if(IntPtr.Size<8 || SendMessageTimeout(video,InputMessage,new IntPtr(4),IntPtr.Zero,0x22,1000,out result)==IntPtr.Zero) {
+            int code=IntPtr.Size<8?0:Marshal.GetLastWin32Error();
+            if(code!=0)throw new Win32Exception(code,"PhonePort did not answer; input stopped without replay");
+            return false;
+        }
+        return ParsePerson(result.ToInt64(),out idleMs,out waitMs);
+    }
+    // From 1.0.5 InputMessage with wParam 5 asks for the licence state; it sends no input and
+    // takes no focus. Works without a Desktop, so a status check opens no input session. Any
+    // failure is logged to standard error and reads as unknown.
+    internal static LicenseState AskLicense(int pid) {
+        if(IntPtr.Size<8) { LicenseState.Log("this iosctl is a 32-bit process and cannot read PhonePort's licence answer");return LicenseState.Unknown; }
+        IntPtr owner=FindMainWindow(pid);
+        IntPtr window=owner==IntPtr.Zero?IntPtr.Zero:FindWindowEx(owner,IntPtr.Zero,"AirWindowsVideoWindow",null);
+        uint actual=0;
+        if(window!=IntPtr.Zero)GetWindowThreadProcessId(window,out actual);
+        if(window==IntPtr.Zero || actual!=(uint)pid) { LicenseState.Log("licence not asked: no PhonePort video window for pid "+pid);return LicenseState.Unknown; }
+        IntPtr result;
+        if(SendMessageTimeout(window,InputMessage,new IntPtr(5),IntPtr.Zero,0x22,1000,out result)==IntPtr.Zero) {
+            LicenseState.Log("licence query to pid "+pid+" failed or timed out (error "+Marshal.GetLastWin32Error()+")");
+            return LicenseState.Unknown;
+        }
+        return LicenseState.Parse(result.ToInt64());
+    }
     static long PersonIdleMs() {
         var info=new LastInput{size=(uint)Marshal.SizeOf(typeof(LastInput))};
         if(!GetLastInputInfo(ref info))throw new InvalidOperationException("Could not read when the mouse or keyboard was last used; input stopped without replay");
@@ -169,7 +218,8 @@ sealed class Desktop : IDisposable {
     // The person at the PC comes first. On 2026-11-20 a scripted tap and Home landed while
     // the owner was using the mirrored phone himself, six seconds after his last click.
     // Scripted input now stands back while PhonePort is the front window and the person is
-    // using the PC, and while a mouse button is held on the PhonePort window.
+    // using it, and while a mouse button is held on the PhonePort window. A batch that has
+    // begun stops as soon as the person uses the window.
     void PersonCheck() {
         if((GetAsyncKeyState(1)&0x8000)!=0 || (GetAsyncKeyState(2)&0x8000)!=0) {
             Point cursor;
@@ -181,8 +231,31 @@ sealed class Desktop : IDisposable {
                     throw new InvalidOperationException("A mouse button is pressed on the PhonePort window: someone is using the phone. Input stopped without replay");
             }
         }
-        if(PersonHasPhone(GetForegroundWindow()==main,PersonIdleMs()))
-            throw new InvalidOperationException("The PhonePort window is in front and the mouse or keyboard was used in the last minute: someone is using the phone. Input stopped without replay");
+        long idleMs;int waitMs;
+        if(!AskPerson(out idleMs,out waitMs)) {
+            if(PersonHasPhone(GetForegroundWindow()==main,PersonIdleMs()))
+                throw new InvalidOperationException("The PhonePort window is in front and the mouse or keyboard was used in the last minute: someone is using the phone. Input stopped without replay");
+            return;
+        }
+        if(batchClock.IsRunning) {
+            if(PersonTookPhone(idleMs,batchClock.ElapsedMilliseconds))
+                throw new InvalidOperationException("The mouse or keyboard was used on the PhonePort window during this input: someone is using the phone. Input stopped without replay");
+            return;
+        }
+        if(PersonHasPhone(GetForegroundWindow()==main,idleMs,waitMs))
+            throw new InvalidOperationException(HeldMessage(idleMs,waitMs));
+    }
+    // At the end of a batch: whether the person used the window while it ran.
+    bool PersonTookOver() {
+        long idleMs;int waitMs;
+        if(!AskPerson(out idleMs,out waitMs))return PersonHasPhone(GetForegroundWindow()==main,PersonIdleMs());
+        return PersonTookPhone(idleMs,batchClock.ElapsedMilliseconds);
+    }
+    // Says when to come back, so an agent can wait and go on without asking its user.
+    internal static string HeldMessage(long idleMs,int waitMs) {
+        long left=Math.Max(1,(waitMs-idleMs+999)/1000);
+        return "The PhonePort window is in front and was used "+(idleMs/1000)+" s ago: someone is using the phone. PhonePort is set to hold an agent back for "+(waitMs/1000)
+            +" s after that (its menu: Receiver > Agent wait after my input). Free in about "+left+" s, or at once when another window is in front. Input stopped without replay";
     }
     // Background: turn phone control on in the receiver without taking the desktop's
     // foreground. The receiver arms control when its video window gets the focus message.
@@ -207,7 +280,7 @@ sealed class Desktop : IDisposable {
         if(heldMouse==0) { rectangle=VideoRect();width=frame.Width;height=frame.Height; }
         else if(width!=frame.Width || height!=frame.Height) throw new InvalidOperationException("Phone rotated during held input");
         if(!acquired) {
-            if(background) { PersonCheck();acquired=true;Arm(); }
+            if(background) { PersonCheck();batchClock.Start();acquired=true;Arm(); }
             else {
                 if((GetAsyncKeyState(1)&0x8000)!=0 || (GetAsyncKeyState(2)&0x8000)!=0)throw new InvalidOperationException("Release the mouse buttons before starting scripted input");
                 acquired=true;
@@ -389,12 +462,81 @@ sealed class Desktop : IDisposable {
         if(background) {
             // Put PhonePort's own focus back where it was, which turns phone control off
             // again. Not if the person has taken the phone meanwhile: the focus is theirs.
-            try { if(armed && ReceiverFocus()==video && !PersonHasPhone(GetForegroundWindow()==main,PersonIdleMs()))SetReceiverFocus(priorFocus); }
+            try { if(armed && ReceiverFocus()==video && !PersonTookOver())SetReceiverFocus(priorFocus); }
             catch(Exception e) { RestoreWarning=(RestoreWarning==null?"":RestoreWarning+" ")+"Input finished; phone control stayed on in PhonePort: "+e.Message; }
         }
         else if(acquired && !keepFocus && previous!=IntPtr.Zero && previous!=main && GetForegroundWindow()==main) {
             if(!SetForegroundWindow(previous))RestoreWarning="Input finished; Windows refused to restore the previous foreground window. Click it to return.";
         }
         process.Dispose();
+    }
+}
+
+// PhonePort's licence state as the receiver reports it (main.cpp, wParam 5), told to an agent
+// as plain facts. The answer: 0x5050304C in the high 32 bits, bits 17 to 31 reserved (ignored),
+// bit 16 set when this copy cannot offer Buy (it runs as administrator), the kind in bits 8 to
+// 15 and the trial's days left in bits 0 to 7 (255: unknown).
+sealed class LicenseState {
+    internal const long Tag=0x5050304CL;
+    // Kinds 1 to 4 follow store_license::Kind; 0 is a packaged run still waiting for the Store.
+    internal const int Pending=0,NotStore=1,Full=2,Trial=3,Inactive=4;
+    internal const int DaysUnknown=255;
+    internal const long NoBuyBit=1L<<16;
+    internal static readonly LicenseState Unknown=new LicenseState("unknown",-1,true);
+    // full, trial, trial_ended, no_store_licence or unknown.
+    internal readonly string Name;
+    // Trial only: whole days left, 0 to 254; -1 when unknown or not a trial.
+    internal readonly int DaysLeft;
+    // False when PhonePort runs as administrator: it then hides its Buy item, because the
+    // Microsoft Store does not sell to an app running as administrator. A receiver that never
+    // sets bit 16 reads as true.
+    internal readonly bool CanBuy;
+    LicenseState(string name,int days,bool canBuy) { Name=name;DaysLeft=days;CanBuy=canBuy; }
+    internal bool Ended { get { return Name=="trial_ended"; } }
+
+    internal const string BuyWhere="To buy, open PhonePort's Menu, Help, Buy PhonePort.";
+    // The receiver's own words for this state are on its unlock panel (main.cpp, LayoutUnlock).
+    internal const string BuyAsAdministrator="PhonePort is running as administrator, so its Buy item is hidden: the Microsoft Store does not sell to an app running as administrator. "+
+        "To buy, start PhonePort without administrator rights, then open Menu, Help, Buy PhonePort.";
+    internal string BuyLine() { return CanBuy?BuyWhere:BuyAsAdministrator; }
+    // Replaces the setup advice once the trial has ended (main.cpp: a locked receiver keeps
+    // AirPlay and Bluetooth off until PhonePort is bought).
+    internal string EndedNext() { return "The free trial has ended. Mirroring and phone control are off until PhonePort is bought. "+BuyLine(); }
+
+    // Set by the self-test, which asks a process that has no PhonePort window on purpose.
+    internal static bool Quiet;
+    internal static void Log(string message) { if(!Quiet)Console.Error.WriteLine("iosctl: "+message); }
+
+    // An answer without the tag (an older receiver answers 0) is unknown, with nothing else said.
+    internal static LicenseState Parse(long reply) {
+        if(((ulong)reply>>32)!=(ulong)Tag)return Unknown;
+        int kind=(int)((reply>>8)&0xFF),days=(int)(reply&0xFF);
+        bool canBuy=(reply&NoBuyBit)==0;
+        switch(kind) {
+            case NotStore:return new LicenseState("no_store_licence",-1,canBuy);
+            case Full:return new LicenseState("full",-1,canBuy);
+            case Trial:return new LicenseState("trial",days==DaysUnknown?-1:days,canBuy);
+            case Inactive:return new LicenseState("trial_ended",-1,canBuy);
+            default:return Unknown; // Pending, or a kind this iosctl does not know
+        }
+    }
+    // The one fact line for a running trial whose days are known; null otherwise.
+    internal string Note() {
+        if(Name!="trial" || DaysLeft<0)return null;
+        string left=DaysLeft==0?"The free trial ends today.":"Free trial: "+DaysLeft+(DaysLeft==1?" day left.":" days left.");
+        return left+" "+BuyLine();
+    }
+    // Adds license, and for a trial with known days trial_days_left and license_note.
+    internal void AddTo(IDictionary<string,object> report) {
+        report["license"]=Name;
+        string note=Note();
+        if(note!=null) { report["trial_days_left"]=DaysLeft;report["license_note"]=note; }
+    }
+    // Licence facts for any status result. Once the trial has ended, the next step is that,
+    // not setup advice: mirroring and control stay off until PhonePort is bought.
+    internal Dictionary<string,object> Apply(Dictionary<string,object> report) {
+        AddTo(report);
+        if(Ended)report["next"]=EndedNext();
+        return report;
     }
 }

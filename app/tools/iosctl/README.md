@@ -12,7 +12,8 @@ From 1.0.2, input goes to the PhonePort window in the background. `iosctl` posts
 
 - The PhonePort window must not be minimized or hidden. Windows gives no focus to such a window, and PhonePort turns phone control on only with it. A refused command says so and sends nothing.
 - While a batch runs, phone control is on inside PhonePort and its status bar says so. When the batch ends, control goes off again, unless you have brought PhonePort to the front yourself in the meantime.
-- The person at the PC comes first. To take the phone from an agent, click the PhonePort window. While PhonePort is the front window and you are using the mouse or keyboard, scripted input is refused, and it stays refused for a minute after you stop. A mouse button held down on the PhonePort window refuses it too. Click another window to hand the phone back. To stop an agent for good, stop it in its host or end Screen Mirroring.
+- The person at the PC comes first. To take the phone from an agent, click the PhonePort window: a batch that is running stops at once. After your last click or key in the PhonePort window, with it in front, an agent stays back for the time you choose in PhonePort's menu under Receiver > Agent wait after my input: Off, 3 seconds, 10 seconds (the default), 30 seconds or 1 minute. The refusal tells the agent how many seconds remain, so it can wait and go on without asking you. A mouse button held down on the PhonePort window refuses input too. Click another window to hand the phone back at once. To stop an agent for good, stop it in its host or end Screen Mirroring.
+- From 1.0.5 PhonePort counts only your own mouse and keyboard use of its window. Working in another program does not hold an agent back, even while PhonePort is the front window. A receiver older than 1.0.5 has no setting: it holds an agent back for a minute after any mouse or keyboard use of the PC while PhonePort is in front.
 - While a batch runs, a pointer moved across PhonePort's picture also moves the phone's pointer.
 
 `--foreground` selects the behavior from before 1.0.2. `iosctl` then brings PhonePort to the front, sends real mouse and keyboard events and restores the previous foreground window when it finishes. Windows refuses to bring PhonePort forward while you work in another window; the command reports `Windows denied focus` and sends nothing. `--keep-focus` leaves PhonePort in front afterwards and implies `--foreground`.
@@ -46,7 +47,7 @@ Output is one JSON object per result. `submitted` means Windows accepted the inp
 
 | Command | Behavior |
 |---|---|
-| `status` | Current frame and receiver control metadata |
+| `status` | Current frame and receiver control metadata, with the [licence fields](#licence-state) |
 | `preflight` | Three consistent, fresh observations with the intended binding ready; no input |
 | `shot PATH [scale]` | Save a PNG and JSON sidecar; scale defaults to 1 |
 | `snapshot PATH [scale]` | Inspect the retained image while mirroring remains active; reports its age; must run alone |
@@ -100,6 +101,24 @@ Normal capture, input and verification reject images older than one second. For 
 
 `iosctl --doctor` finds a single running receiver and reports the next setup step without focus changes or input. It identifies a missing receiver, duplicate receivers, unavailable frame interface, stopped/paused mirroring, missing picture, stale control status, incomplete control connection, busy input and idle image. With several receivers, use `--doctor --pid PID` to inspect one explicitly. It does not alter pairing, firewall settings or processes. Every result includes `data_folder`, where the receiver keeps `settings.ini`, `debug.txt` and `crashes`: `%LOCALAPPDATA%\AirWindows` for the ZIP and source builds, the package's `LocalState` folder for a Microsoft Store install (`data_folder_basis` says which). A `ready` result means software prerequisites passed; test actual click, text and Home behavior on the phone.
 
+### Licence state
+
+`--doctor`, the `status` command and the MCP tool `phoneport_status` report the receiver's licence state as `license`:
+
+| `license` | Meaning |
+|---|---|
+| `full` | PhonePort was bought |
+| `trial` | The free trial is running |
+| `trial_ended` | The free trial has ended. Mirroring and phone control are off until PhonePort is bought |
+| `no_store_licence` | Not a Microsoft Store copy (a ZIP or source build) |
+| `unknown` | A receiver older than 1.0.5, a Store copy whose Store answer has not arrived yet, or no answer |
+
+For a trial whose days are known, the result also gives `trial_days_left` (0 to 254) and `license_note`, one line such as `Free trial: 12 days left. To buy, open PhonePort's Menu, Help, Buy PhonePort.` (`The free trial ends today.` on the last day). With `trial_ended`, the `next` of `--doctor`, `phoneport_status`, the `status` command and every MCP tool failure says that the trial has ended, that mirroring and control are off until PhonePort is bought, and where the Buy item is, in place of setup advice. A refusal of a tool's arguments keeps its own `next`. A locked receiver has no picture, so `status` then fails; its error line still carries `license` and that `next`, because the licence is asked before any frame is read.
+
+PhonePort hides its Buy item while it runs as administrator, because the Microsoft Store does not sell to an app running as administrator. A 1.0.5 receiver says so in its answer. The trial line and the trial-ended `next` then say that PhonePort is running as administrator and its Buy item is hidden, and that to buy, the person starts PhonePort without administrator rights and then opens Menu, Help, Buy PhonePort.
+
+The query sends no input and takes no focus. When it fails, the error code goes to standard error and `license` is `unknown`.
+
 `wake` requires the helper from **0.3.1-rc.3 or later**. Doctor and idle snapshots require the receiver from **0.3.1-rc.2 or later**. Older receivers still support fresh captures; upgrade both executables together for the new commands. `preflight` remains the three-observation check before input.
 
 ## MCP server
@@ -134,7 +153,7 @@ With a ZIP or source build, give the full path to `iosctl.exe` as the command.
 
 | Tool | Behavior |
 |---|---|
-| `phoneport_status` | Setup check with the next step, as `--doctor`. No input, no focus change |
+| `phoneport_status` | Setup check with the next step and the [licence state](#licence-state), as `--doctor`. No input, no focus change |
 | `phoneport_screenshot` | The phone's picture as JPEG or PNG, with its width, height and age. `x`, `y`, `width` and `height` return one region enlarged for reading. No input, no focus change |
 | `phoneport_tap` | One tap |
 | `phoneport_swipe` | One drag; `flick` makes it fast and straight |
@@ -148,15 +167,15 @@ What a host should know:
 - Coordinates are pixels of the picture the server returns, with 0,0 at the top left. The server shrinks a picture whose longer side exceeds the limit and converts coordinates back to phone pixels itself. Take coordinates from the newest full screenshot.
 - Every input tool waits `wait_ms` (default 700, at most 5000) and then returns the picture, so one call both acts and observes. The result also gives `change_permille` and `screen_changed`. They report pixels, not task success.
 - A still screen sends no frames. `phoneport_screenshot` then returns the kept picture and says how old it is. An input tool starts with `wake` whenever the newest frame is older than 300 ms.
-- Input goes to the PhonePort window in the background, so the user can keep working in another window. A minimized or hidden PhonePort window refuses input. So does a person using the phone: PhonePort in front with the mouse or keyboard used in the last minute, or a mouse button held down on its window. Each refusal says what to ask the user.
+- Input goes to the PhonePort window in the background, so the user can keep working in another window. A minimized or hidden PhonePort window refuses input, and the refusal says what to ask the user. A person using the phone refuses it too: PhonePort in front and used within the wait the user set (10 seconds by default), used during the input, or a mouse button held down on its window. That refusal says how many seconds remain. Wait, take a new screenshot and continue; ask the user only if it keeps happening.
 - With `--foreground`, input brings the PhonePort window to the front and restores the previous window afterwards. If the user is working in another window, Windows refuses, the tool reports `Windows denied focus` and nothing is sent.
 - A tool that fails returns a result marked `isError` with `error`, `input_may_have_been_submitted` and `next`. Nothing is retried. After a failure that may have sent input, look before acting again.
 - Standard output carries protocol messages only. Diagnostics go to standard error.
 - Pictures go to the host and from there to its model. They can hold private information.
 
-The self-test covers the protocol answers, argument refusal, coordinate conversion and a screenshot read over a real local pipe. It sends no input.
+The self-test covers the protocol answers, argument refusal, coordinate conversion, the licence answers and a screenshot read over a real local pipe. It sends no input.
 
-Home and shortcuts go to the video window as the private message `WM_APP + 40` (`0x8028`), which PhonePort 1.0.3 and later handle. `iosctl` first sends it with wParam 0 and no input; the receiver answers `0x50503031`, and an older receiver answers 0. wParam 1 is Home; wParam 2 is one key with lParam = HID usage | modifiers << 8 (Ctrl 1, Shift 2, Option 4, Command 8). Plain keys still go as key messages, so they keep working with older receivers.
+Home and shortcuts go to the video window as the private message `WM_APP + 40` (`0x8028`), which PhonePort 1.0.3 and later handle. `iosctl` first sends it with wParam 0 and no input; the receiver answers `0x50503031`, and an older receiver answers 0. wParam 1 is Home; wParam 2 is one key with lParam = HID usage | modifiers << 8 (Ctrl 1, Shift 2, Option 4, Command 8). From 1.0.5, wParam 4 sends no input and asks about the person at the PC: the answer has `0x5050` in its top 16 bits, the chosen wait in seconds in bits 32 to 47 and, in the low 32 bits, the milliseconds since the person's last mouse or keyboard input to PhonePort's window (`0xFFFFFFFF` when there was none in this run). From 1.0.5, wParam 5 sends no input and asks for the licence state: the answer has `0x5050304C` in its high 32 bits, bits 17 to 31 reserved, bit 16 set when this copy cannot offer Buy because it runs as administrator, the kind in bits 8 to 15 (0 waiting for the Store, 1 not a Store copy, 2 bought, 3 trial, 4 trial ended) and the trial's days left in bits 0 to 7 (255 when unknown). An answer without that tag, such as the 0 an older receiver gives, reads as `unknown`. Plain keys still go as key messages, so they keep working with older receivers.
 
 Device run, 2026-11-20: all eight tools ran against an iPhone 14 Pro mirrored to the 1.0.1 receiver from the Microsoft Store, in the background, while another program had the keyboard and mouse. The run opened Spotlight, typed a search, pressed Enter, tapped Calculator keys one at a time and in a batch, went Home and paged the Home Screen both ways. A separate Claude Code session that was given the server opened Calculator and worked out 12 × 12 in 21 seconds with four tool calls. A minimized window refused input and sent nothing. During that run a scripted tap and Home landed while the owner was using the mirrored phone by hand, six seconds after his last click. The rule that a front PhonePort window with a person at the PC refuses input was added because of it and then seen to work: with PhonePort in front and the owner's last input 21 seconds old, a command-line `wake` and an MCP key press were both refused and sent nothing. The same phone then mirrored to the 1.0.2 build itself, with a second paired iPhone connected over Bluetooth: PhonePort let go of the other phone, the mirroring one was chosen, and search, typing, Enter, a batch of taps, Home and paging all worked through the MCP server. Not run that day: `--foreground` with PhonePort in front, the held-mouse-button refusal, and landscape.
 

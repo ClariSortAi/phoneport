@@ -1,11 +1,16 @@
 // LicenseCheck: what a Microsoft Store license answer means for the receiver
 // (app/src/license_state.cpp), the --selftest-license parser, and when Help > Rate
-// PhonePort… and its one-time line show (app/src/rating.h). No Store call, no window,
-// no settings.
+// PhonePort… and its one-time line show (app/src/rating.h), the answer to iosctl's license
+// query (app/src/iosctl_reply.h) and the support page's help links (app/src/help_link.h).
+// No Store call, no window, no settings.
 
+#include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <string>
 
+#include "help_link.h"
+#include "iosctl_reply.h"
 #include "license_state.h"
 #include "rating.h"
 
@@ -305,6 +310,98 @@ void CheckRating() {
     }
 }
 
+void CheckIosctlReply() {
+    using iosctl_reply::License;
+    const auto state = [](Kind kind, int days) {
+        store_license::State value;
+        value.kind = kind;
+        value.daysLeft = days;
+        return value;
+    };
+    const auto kindOf = [](uint64_t reply) { return (reply >> 8) & 0xFF; };
+    const auto daysOf = [](uint64_t reply) { return reply & 0xFF; };
+    // Bits 17 to 31 are reserved and zero.
+    const auto tagged = [](uint64_t reply) { return (reply >> 32) == 0x5050304C && ((reply >> 17) & 0x7FFF) == 0; };
+    const auto cannotBuy = [](uint64_t reply) { return ((reply >> 16) & 1) != 0; };
+
+    Check(License(false, state(Kind::NotStore, -1), true) == 0x5050304C000001FFULL, "not a Store copy: kind 1, days 255");
+    Check(License(false, state(Kind::Full, -1), true) == 0x5050304C000002FFULL, "bought: kind 2, days 255");
+    Check(License(false, state(Kind::Trial, 5), true) == 0x5050304C00000305ULL, "trial with 5 days: kind 3, days 5");
+    Check(License(false, state(Kind::Inactive, -1), true) == 0x5050304C000004FFULL, "trial ended: kind 4, days 255");
+    Check(License(true, state(Kind::NotStore, -1), true) == 0x5050304C000000FFULL, "Store not answered yet: kind 0, days 255");
+    Check(kindOf(License(true, state(Kind::Full, -1), true)) == 0, "fail-open Full without an answer: still pending");
+    Check(daysOf(License(true, state(Kind::Trial, 3), true)) == 255, "pending: no days, whatever the state says");
+    Check(daysOf(License(false, state(Kind::Trial, 0), true)) == 0, "trial ends today: days 0");
+    Check(daysOf(License(false, state(Kind::Trial, 1), true)) == 1, "trial with 1 day: days 1");
+    Check(daysOf(License(false, state(Kind::Trial, 254), true)) == 254, "trial with 254 days: days 254");
+    Check(daysOf(License(false, state(Kind::Trial, 365), true)) == 254, "trial with 365 days: sent as 254");
+    Check(daysOf(License(false, state(Kind::Trial, -1), true)) == 255, "trial with unknown days: days 255");
+    Check(daysOf(License(false, state(Kind::Full, 4), true)) == 255, "days only for a trial");
+    Check(License(false, state(Kind::Trial, 5), false) == 0x5050304C00010305ULL,
+          "elevated trial with 5 days: bit 16 set, kind 3, days 5");
+    Check(License(false, state(Kind::Inactive, -1), false) == 0x5050304C000104FFULL,
+          "elevated copy whose trial ended: bit 16 set, kind 4");
+    Check(!cannotBuy(License(false, state(Kind::Trial, 5), true)), "a copy that can offer Buy: bit 16 clear");
+    for (bool pending : {false, true}) {
+        for (bool canBuy : {false, true}) {
+            for (Kind kind : {Kind::NotStore, Kind::Full, Kind::Trial, Kind::Inactive}) {
+                const uint64_t reply = License(pending, state(kind, 7), canBuy);
+                Check(tagged(reply), "every reply carries the PP0L tag and zero bits 17 to 31");
+                Check(cannotBuy(reply) == !canBuy, "bit 16 is set exactly when the copy cannot offer Buy");
+                Check(kindOf(reply) <= 4, "kind stays in bits 8 to 15");
+            }
+        }
+    }
+}
+
+void CheckHelpLinks() {
+    const std::wstring base = L"https://www.graniteai.co/PhonePort/Support";
+    Check(help_link::Build(base, L"1.0.5", help_link::kNetworkPublic) ==
+              L"https://www.graniteai.co/PhonePort/Support?v=1.0.5&s=network-public#network-public",
+          "help link: version, step and the step's fragment, nothing else");
+    Check(help_link::Build(base, L"1.0.5-rc.1", help_link::kConnected) ==
+              L"https://www.graniteai.co/PhonePort/Support?v=1.0.5-rc.1&s=connected#connected",
+          "help link keeps a version suffix");
+    const std::wstring steps[] = {help_link::kAdapterMissing, help_link::kAdapterNoPeripheral, help_link::kNetworkPublic,
+                                  help_link::kMirror,         help_link::kPair,                help_link::kChoosePhone,
+                                  help_link::kTrialEnded,     help_link::kHelpMenu,            help_link::kConnected};
+    const std::wstring expected[] = {L"adapter-missing", L"adapter-no-peripheral", L"network-public", L"mirror", L"pair",
+                                     L"choose-phone",    L"trial-ended",           L"help-menu",      L"connected"};
+    for (size_t i = 0; i < std::size(steps); ++i) {
+        Check(steps[i] == expected[i], "help step name matches the support page's section id");
+    }
+
+    // A configured base URL with a query or a fragment of its own.
+    Check(help_link::Build(L"https://example.org/Support?ref=pp", L"1.0.5", help_link::kPair) ==
+              L"https://example.org/Support?ref=pp&v=1.0.5&s=pair#pair",
+          "base with a query: joined with '&'");
+    Check(help_link::Build(L"https://example.org/Support#top", L"1.0.5", help_link::kMirror) ==
+              L"https://example.org/Support?v=1.0.5&s=mirror#mirror",
+          "base with a fragment: the fragment is dropped before the query");
+    Check(help_link::Build(L"https://example.org/Support?ref=pp#top", L"1.0.5", help_link::kTrialEnded) ==
+              L"https://example.org/Support?ref=pp&v=1.0.5&s=trial-ended#trial-ended",
+          "base with a query and a fragment");
+
+    // The setup guide's links: the command ids are 41016 + these numbers, so the order is fixed.
+    using help_link::GuidePlace;
+    using help_link::GuideStep;
+    Check(static_cast<int>(GuidePlace::Network) == 0 && static_cast<int>(GuidePlace::Adapter) == 1 &&
+              static_cast<int>(GuidePlace::Mirror) == 2 && static_cast<int>(GuidePlace::Pair) == 3 &&
+              static_cast<int>(GuidePlace::ChoosePhone) == 4 && static_cast<int>(GuidePlace::Count) == 5,
+          "guide link order: network, adapter, mirror, pair, choose-phone");
+    const wchar_t* const byPlace[] = {help_link::kNetworkPublic, help_link::kAdapterMissing, help_link::kMirror,
+                                      help_link::kPair, help_link::kChoosePhone};
+    for (int place = 0; place < static_cast<int>(GuidePlace::Count); ++place) {
+        Check(std::wstring(GuideStep(static_cast<GuidePlace>(place), false)) == byPlace[place],
+              "guide link number maps to its step name");
+    }
+    Check(std::wstring(GuideStep(GuidePlace::Adapter, true)) == help_link::kAdapterNoPeripheral,
+          "adapter link without the peripheral role: adapter-no-peripheral");
+    Check(std::wstring(GuideStep(GuidePlace::Network, true)) == help_link::kNetworkPublic,
+          "the adapter answer changes only the adapter link");
+    Check(std::wstring(GuideStep(GuidePlace::Count, false)) == help_link::kHelpMenu, "not a place: the support page's top");
+}
+
 }  // namespace
 
 int main() {
@@ -312,6 +409,8 @@ int main() {
     CheckSelfTestParser();
     CheckTracker();
     CheckRating();
+    CheckIosctlReply();
+    CheckHelpLinks();
     if (g_failures) {
         std::printf("LicenseCheck: %d of %d checks failed\n", g_failures, g_checks);
         return 1;

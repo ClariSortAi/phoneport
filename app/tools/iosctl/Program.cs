@@ -197,9 +197,17 @@ static class Program {
             }
         }
     }
+    // A batch's error line. A batch with status carries the licence facts too, and the
+    // trial-ended next: a locked receiver has no picture, so status fails there.
+    internal static Dictionary<string,object> ErrorResult(string error,bool submitted,LicenseState licence) {
+        var result=new Dictionary<string,object>{{"status","error"},{"error",error},{"input_may_have_been_submitted",submitted},{"replayed",false}};
+        return licence==null?result:licence.Apply(result);
+    }
     internal static int Execute(int pid,Plan plan,Targets targets,bool keep,bool foreground=false) {
         var session=new FrameSession();Desktop desktop=null;byte[] baseline=null;int hold=-1; // -1: per-gesture default (flick 40 ms, page 300 ms)
         var total=Stopwatch.StartNew();
+        // Asked before any frame is read, so status reports it from a locked receiver too.
+        LicenseState licence=plan.Commands.Any(c=>c.Name=="status")?Desktop.AskLicense(pid):null;
         try {
             if(plan.Commands[0].Name=="snapshot") {
                 var c=plan.Commands[0];
@@ -281,7 +289,7 @@ static class Program {
                 int idleTimeout=3500;
                 using(var frame=Read(pid,session,plan.Control)) {
                     switch(c.Name) {
-                        case "status":Output(frame.Meta);continue;
+                        case "status":Output(licence.Apply(frame.Meta));continue;
                         case "preflight":
                             for(int i=0;i<2;i++){Thread.Sleep(150);using(var probe=Read(pid,session,true)){}}
                             Output(new{command=c.Name,status="ready",pid=pid,width=frame.Width,height=frame.Height,physical_input="not_tested"});continue;
@@ -323,7 +331,7 @@ static class Program {
             return 0;
         } catch(Exception e) {
             bool mayHaveSubmitted=desktop!=null && desktop.Submitted;
-            Console.Error.WriteLine(Frames.Json.Serialize(new{status="error",error=e.Message,input_may_have_been_submitted=mayHaveSubmitted,replayed=false}));return 1;
+            Console.Error.WriteLine(Frames.Json.Serialize(ErrorResult(e.Message,mayHaveSubmitted,licence)));return 1;
         } finally {
             if(desktop!=null){desktop.Dispose();if(desktop.RestoreWarning!=null)Console.Error.WriteLine(Frames.Json.Serialize(new{status="warning",message=desktop.RestoreWarning}));}
         }

@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "help_link.h"
+
 struct GuideState {
     std::wstring receiverName;
     std::wstring addresses;            // empty while the PC has no network
@@ -33,14 +35,21 @@ struct GuideState {
 
 class Guide {
 public:
+    // The support links the guide shows beside a step that is not done, or beside the network
+    // or adapter warning. Each is a link the person clicks; the parent builds its address
+    // (help_link::GuideStep). The order is pinned in help_link.h.
+    using Help = help_link::GuidePlace;
+
     // WM_COMMAND ids sent to the parent: pair, choose phone N (firstPhone + N),
-    // close (the user is done with the guide or wants it out of the way), and open
-    // Windows' network settings (the network is Public).
+    // close (the user is done with the guide or wants it out of the way), open
+    // Windows' network settings (the network is Public), and open the support link
+    // for a Help place (firstHelp + the place's number; 0: no links).
     struct Commands {
         int pair = 0;
         int firstPhone = 0;
         int close = 0;
         int network = 0;
+        int firstHelp = 0;
     };
     static constexpr int kMaxPhones = 3;
 

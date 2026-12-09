@@ -69,6 +69,7 @@ with zipfile.ZipFile(source) as archive:
         "app/src/frame_server.cpp", "app/src/control_queue.h", "app/src/pc_keys.h", "app/src/phone_pairs.h",
         "app/src/license_state.h", "app/src/license_state.cpp", "app/src/store_license.h", "app/src/store_license.cpp",
         "app/src/rating.h", "app/src/package_info.h", "app/src/package_info.cpp",
+        "app/src/help_link.h", "app/src/iosctl_reply.h",
         "app/src/bluetooth_check.h", "app/src/bluetooth_check.cpp", "app/src/network_check.h", "app/src/network_check.cpp",
         "app/src/crash.cpp", "app/src/crash.h",
         "app/src/mdnsd_win.c", "app/src/ui.cpp", "app/src/ui.h", "app/src/guide.cpp", "app/src/guide.h",

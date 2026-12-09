@@ -31,6 +31,8 @@
 #include "capture.h"
 #include "crash.h"
 #include "guide.h"
+#include "help_link.h"
+#include "iosctl_reply.h"
 #include "license_state.h"
 #include "log.h"
 #include "media_sink.h"
@@ -72,9 +74,14 @@ constexpr int kPairControl=41001, kPeerControl=41002, kBindControl=41003, kDisco
 constexpr int kShotControl=41006, kRecordControl=41007, kFullControl=41008, kMenuControl=41009;
 constexpr int kStatusControl=41010, kGuideOpenControl=41011, kGuideCloseControl=41012;
 constexpr int kNetworkControl=41013;              // "Open network settings" on the idle screen and in the guide
+constexpr int kTrialHelpControl=41014;            // the unlock panel's support link (help step trial-ended)
+constexpr int kNetworkHelpControl=41015;          // the idle screen network card's support link (network-public)
+constexpr int kGuideHelpFirst=41016;              // the setup guide's support links: + Guide::Help, through 41020
 constexpr int kPeerFirst=41100, kPeerLast=41131;  // phones in the phone button's menu and the setup guide
 constexpr int kDumpMenuCommand=41200;             // --selftest-menu: write the menu, as it would open now, to the log
 constexpr int kExpireCommand=41201;               // --selftest-license only: the simulated trial ends now
+constexpr int kPersonCommand=41202;               // --selftest-menu only: counts as the person's input to the window, now
+constexpr int kConnectedCommand=41203;            // --selftest-menu only: as if the phone was controlled for the first time, now
 // Heights at 96 DPI: the button row above the picture and the status bar below it.
 constexpr int kTopBar = 52;
 constexpr int kStatusBar = 30;
@@ -83,6 +90,9 @@ constexpr DWORD kCursorHideMs = 3000;
 constexpr DWORD kToastMs = 5000;
 constexpr DWORD kRateNudgeMs = 15000;  // the one-time line pointing to Help > Rate PhonePort…
 constexpr wchar_t kRateNudgeText[] = L"Ratings help others find PhonePort: Menu › Help › Rate PhonePort…";
+// The one-time status bar link after the phone is controlled for the first time (help step connected).
+constexpr DWORD kConnectedLineMs = 20000;
+constexpr wchar_t kConnectedText[] = L"Phone connected. Open the agent quick start.";
 constexpr UINT WM_APP_RECORDER = WM_APP + 20;  // recorder notices wait in app.recorderNotices (lParam unused)
 constexpr UINT WM_APP_LICENSE = WM_APP + 21;  // the Store license layer queued events; see StoreLicense::Take
 constexpr UINT_PTR kLicenseWaitTimer = 7;      // no Store answer in time: start as fully licensed
@@ -95,8 +105,19 @@ constexpr UINT WM_APP_NETWORK = WM_APP + 23;   // background network_check::Moni
 // wParam 0 asks whether this receiver takes them and returns kIosctlInputReply (an older receiver
 // returns 0); 1 is Home; 2 is one key press with lParam = HID usage | modifiers << 8 (key_strokes.h);
 // 3 (from 1.0.4) is one Unicode codepoint submitted as ControlKind::Text (e.g. '\n', '\t').
+// 4 (from 1.0.5) asks about the person at the PC and sends nothing: the answer is
+// kIosctlPersonReply | agent wait in seconds << 32 | milliseconds since the person's last mouse or
+// keyboard input to PhonePort's windows (kIosctlNoPersonInput when there was none in this run).
+// 5 (from 1.0.5) asks about the Store license and sends nothing; iosctl_reply.h builds the answer.
 constexpr UINT WM_APP_IOSCTL_INPUT = WM_APP + 40;
 constexpr LRESULT kIosctlInputReply = 0x50503031;  // "PP01"
+constexpr ULONGLONG kIosctlPersonReply = 0x5050000000000000ULL;
+constexpr ULONGLONG kIosctlNoPersonInput = 0xFFFFFFFFULL;
+// Receiver > Agent wait after my input, in seconds. 0 is off.
+struct AgentWait { int seconds; const wchar_t* label; };
+constexpr AgentWait kAgentWaits[] = {
+    {0, L"&Off: an agent can act at once"}, {3, L"&3 seconds"}, {10, L"&10 seconds"},
+    {30, L"3&0 seconds"}, {60, L"1 &minute"}};
 constexpr UINT_PTR kAdapterTimer = 8;          // starts the launch check once the window is up
 constexpr UINT kAdapterDelayMs = 1500;
 constexpr ULONGLONG kNetworkPollMs = 3000;     // how often the network type is read again
@@ -189,6 +210,8 @@ struct App {
     bool recordLabelStop = false;     // what the Record button currently says
     bool statusReady = false, statusFocused = false;  // state the status bar was last drawn for
     ULONGLONG lastFocusedTick = 0;    // when the phone last had the keyboard
+    ULONGLONG personInputTick = 0;    // the person's last real mouse or keyboard input to PhonePort; 0: none yet
+    POINT personMovePoint{LONG_MIN, LONG_MIN};  // where the pointer was at the last move seen with PhonePort in front
     int selfTestRecordSeconds = 0;
     bool selfTestMenu = false;
     bool selfTestScreenshot = false;
@@ -243,6 +266,16 @@ struct App {
     ULONGLONG rateNudgeUntil = 0;  // the line is up until then; non-zero once it was shown in this run
     bool selfTestRatingGiven = false;
     std::wstring selfTestRating;   // --selftest-rating <0-3|shown>
+    bool rateWaitLogged = false;   // the line was due while another window was in front; logged once per run
+    ULONGLONG lastLicenseReply = 0;  // the last answer to iosctl's license query, logged when it changes
+    // The one-time "Phone connected" status bar link: due while SetupControlled is true and
+    // ConnectedLinkShown is false (settings.ini), in any run.
+    bool connectedLinePending = false;  // --selftest-menu command 41203 only: due in this self-test
+    ULONGLONG connectedLineUntil = 0;  // the line is up until then; non-zero once it was shown in this run
+    bool statusLinkPressed = false;     // the left button went down on the status bar's link
+    ULONGLONG statusLinkOpenedTick = 0; // when the link was opened: the rest of a double click is not fullscreen
+    HWND controlTrialHelp = nullptr;    // support link on the unlock panel
+    HWND controlNetworkHelp = nullptr;  // support link in the idle screen's network card
 
     bool packaged = false;         // package identity (an MSIX install)
     // Bluetooth adapter, checked once shortly after launch. Unknown says nothing.
@@ -300,6 +333,26 @@ bool RateOffered(const App& app) {
     return rating::Offered(app.licensing.asked && app.licensing.tracker.FromStore(), app.licensing.state.kind);
 }
 
+// The status bar shows the one-time "Phone connected" line, which is a link while it is up.
+bool StatusLinkUp(const App& app) {
+    return GetTickCount64() < app.connectedLineUntil && app.lastControlStatus == kConnectedText;
+}
+
+// The answer to iosctl's license query (WM_APP_IOSCTL_INPUT, wParam 5; iosctl_reply.h).
+// Pending: the Store was asked and no answer or purchase has arrived in this run.
+ULONGLONG LicenseReply(const App& app) {
+    const auto& licensing = app.licensing;
+    const bool pending = licensing.asked && !licensing.tracker.last && !licensing.tracker.purchased;
+    return iosctl_reply::License(pending, licensing.state, licensing.canBuy);
+}
+
+// The support page at one setup step's section (help_link.h), for a link the person clicks.
+// The default AIRWINDOWS_SUPPORT_URL, graniteai.co, redirects to www.graniteai.co with the
+// query string kept (checked 2026-12-05).
+std::wstring HelpLink(const wchar_t* step) {
+    return help_link::Build(AIRWINDOWS_SUPPORT_URL, L"" APP_VERSION_STRING, step);
+}
+
 // Posted by a second launch to the receiver already running. wParam bit 0: the
 // new launch asked for --frames.
 UINT SecondLaunchMessage() {
@@ -326,7 +379,8 @@ void RebuildFonts(App& app) {
     app.uiTitle = ui::CreateTextFont(app.window, 14, true);
     app.iconFont = ui::CreateIconFont(app.window, 11);
     for (HWND control : {app.controlPeer, app.controlHome, app.controlShot, app.controlRecord, app.controlFull,
-                         app.controlMenu, app.controlStatus, app.controlGuideOpen, app.controlNetwork}) {
+                         app.controlMenu, app.controlStatus, app.controlGuideOpen, app.controlNetwork,
+                         app.controlTrialHelp, app.controlNetworkHelp}) {
         if (control) {
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(app.uiFont), TRUE);
         }
@@ -685,6 +739,12 @@ HMENU BuildMenu() {
     AppendMenuW(receiver, MF_STRING, IDM_RESTART, L"Restart &AirPlay service");
     AppendMenuW(receiver, MF_STRING, IDM_OPEN_LOG_FOLDER, L"Open &log folder");
     AppendMenuW(receiver, MF_SEPARATOR, 0, nullptr);
+    HMENU agentWait = CreatePopupMenu();
+    for (size_t i = 0; i < std::size(kAgentWaits); ++i) {
+        AppendMenuW(agentWait, MF_STRING, IDM_AGENT_WAIT_FIRST + static_cast<UINT>(i), kAgentWaits[i].label);
+    }
+    AppendMenuW(receiver, MF_POPUP, reinterpret_cast<UINT_PTR>(agentWait), L"A&gent wait after my input");
+    AppendMenuW(receiver, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(receiver, MF_STRING, IDM_EXIT, L"E&xit");
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(receiver), L"&Receiver");
 
@@ -743,6 +803,11 @@ void SyncMenu(App& app) {
     for (size_t i = 0; i < qualities.size(); ++i) {
         const bool current = app.settings.videoQuality == qualities[i].name;
         CheckMenuItem(menu, IDM_QUALITY_FIRST + static_cast<UINT>(i), current ? MF_CHECKED : MF_UNCHECKED);
+    }
+    // A value typed into settings.ini that the menu does not list leaves every entry unchecked.
+    for (size_t i = 0; i < std::size(kAgentWaits); ++i) {
+        CheckMenuItem(menu, IDM_AGENT_WAIT_FIRST + static_cast<UINT>(i),
+                      app.settings.agentWaitSeconds == kAgentWaits[i].seconds ? MF_CHECKED : MF_UNCHECKED);
     }
     CheckMenuItem(menu, IDM_FPS_30, app.settings.maxFps == 30 ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(menu, IDM_FPS_60, app.settings.maxFps == 60 ? MF_CHECKED : MF_UNCHECKED);
@@ -954,6 +1019,7 @@ struct UnlockLayout {
     std::vector<UnlockLine> lines;
     RECT icon{};    // empty when the window is too short for it
     RECT buy{};
+    RECT help{};    // the support link (help step trial-ended); empty without its button
 };
 
 UnlockLayout LayoutUnlock(App& app, HDC dc, const UnlockFonts& fonts, const RECT& idle) {
@@ -1001,6 +1067,15 @@ UnlockLayout LayoutUnlock(App& app, HDC dc, const UnlockFonts& fonts, const RECT
         total += buttonHeight + Scale(window, 22);
     }
     for (const Part& part : below) total += measure(part) + part.gapAfter;
+    const int helpGap = Scale(window, 14);
+    const int helpHeight = Scale(window, 28);
+    const int helpWidth = app.controlTrialHelp
+                              ? ui::ButtonWidth(app.controlTrialHelp, ui::ButtonLook{ui::ButtonKind::Subtle}, app.uiFont) +
+                                    Scale(window, 24)
+                              : 0;
+    if (helpWidth) {
+        total += helpGap + helpHeight;
+    }
 
     int y = idle.top + std::max<int>(Scale(window, 24), (idle.bottom - idle.top - total) / 2 - Scale(window, 12));
     if (showIcon) {
@@ -1019,6 +1094,10 @@ UnlockLayout LayoutUnlock(App& app, HDC dc, const UnlockFonts& fonts, const RECT
         y += buttonHeight + Scale(window, 22);
     }
     for (const Part& part : below) place(part);
+    if (helpWidth) {
+        const int helpLeft = (idle.left + idle.right - helpWidth) / 2;
+        layout.help = RECT{helpLeft, y + helpGap, helpLeft + helpWidth, y + helpGap + helpHeight};
+    }
     return layout;
 }
 
@@ -1043,6 +1122,7 @@ bool OfferGuide(const App& app, const RECT& idle) {
 struct NetworkCard {
     bool shown = false;
     RECT card{}, text{}, button{};
+    RECT help{};  // the support link (help step network-public) beside the button; empty without it
     std::wstring words;
 };
 
@@ -1105,9 +1185,21 @@ NetworkCard LayoutNetworkCard(const App& app, HDC dc, HFONT font, const RECT& id
     const int buttonWidth = std::max(Scale(window, 190),
                                      ui::ButtonWidth(app.controlNetwork, ui::ButtonLook{ui::ButtonKind::Accent, ui::kGlyphSettings},
                                                      app.uiFont) + Scale(window, 24));
-    const int buttonLeft = (layout.card.left + layout.card.right - buttonWidth) / 2;
-    layout.button = RECT{buttonLeft, layout.text.bottom + Scale(window, 12), buttonLeft + buttonWidth,
-                         layout.text.bottom + Scale(window, 12) + buttonHeight};
+    const int helpGap = Scale(window, 8);
+    int helpWidth = app.controlNetworkHelp
+                        ? ui::ButtonWidth(app.controlNetworkHelp, ui::ButtonLook{ui::ButtonKind::Subtle}, app.uiFont) +
+                              Scale(window, 24)
+                        : 0;
+    if (buttonWidth + helpGap + helpWidth > width - padding * 2) {
+        helpWidth = 0;  // too narrow for both: Help > PhonePort support still reaches the page
+    }
+    const int rowWidth = buttonWidth + (helpWidth ? helpGap + helpWidth : 0);
+    const int buttonLeft = (layout.card.left + layout.card.right - rowWidth) / 2;
+    const int rowTop = layout.text.bottom + Scale(window, 12);
+    layout.button = RECT{buttonLeft, rowTop, buttonLeft + buttonWidth, rowTop + buttonHeight};
+    if (helpWidth) {
+        layout.help = RECT{layout.button.right + helpGap, rowTop, layout.button.right + helpGap + helpWidth, rowTop + buttonHeight};
+    }
     return layout;
 }
 
@@ -1904,6 +1996,8 @@ ui::ButtonLook LookFor(const App& app, HWND control) {
     } else if (control == app.controlNetwork) {
         look.kind = ui::ButtonKind::Accent;
         look.glyph = ui::kGlyphSettings;
+    } else if (control == app.controlTrialHelp || control == app.controlNetworkHelp) {
+        look.kind = ui::ButtonKind::Subtle;  // a link to the support page
     }
     return look;
 }
@@ -1986,7 +2080,9 @@ void DrawStatus(const App& app, const DRAWITEMSTRUCT& item) {
     const bool toast = GetTickCount64() < app.toastUntil;
     const NativeControlState& state = app.controlState;
     const bool rateLine = app.lastControlStatus == kRateNudgeText;  // not Bluetooth news: no Bluetooth colour
+    const bool link = StatusLinkUp(app);  // the "Phone connected" line: drawn as a link
     const COLORREF dot = toast || rateLine ? ui::kAccent
+                         : link ? ui::kGood
                          : state.focused ? ui::kAccent
                          : (state.ready && app.hasPicture) ? ui::kGood  // green only while that phone is on screen
                          : (!state.bound.empty() || state.published || !app.controlPeers.empty()) ? ui::kWarn
@@ -1996,9 +2092,24 @@ void DrawStatus(const App& app, const DRAWITEMSTRUCT& item) {
     ui::FillCircle(dc, left + Scale(app.window, 4), height / 2, Scale(app.window, 4), dot);
     left += Scale(app.window, 16);
     RECT text{left, 0, std::max(left, right), height};
-    SetTextColor(dc, toast ? ui::kText : ui::kTextDim);
+    HFONT underlined = nullptr;
+    if (link) {
+        LOGFONTW font{};
+        if (GetObjectW(app.uiFont, sizeof(font), &font) == sizeof(font)) {
+            font.lfUnderline = TRUE;
+            underlined = CreateFontIndirectW(&font);
+        }
+        if (underlined) {
+            SelectObject(dc, underlined);
+        }
+    }
+    SetTextColor(dc, link ? ui::kAccent : toast ? ui::kText : ui::kTextDim);
     DrawTextW(dc, app.lastControlStatus.c_str(), -1, &text,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    if (underlined) {
+        SelectObject(dc, app.uiFont);
+        DeleteObject(underlined);
+    }
 
     BitBlt(item.hDC, bounds.left, bounds.top, width, height, dc, 0, 0, SRCCOPY);
     SelectObject(dc, oldFont);
@@ -2099,19 +2210,32 @@ void LayoutControls(App& app, int width, int height) {
         }
         ShowWindow(panel, guide ? SW_SHOWNA : SW_HIDE);
     }
-    // A locked receiver shows the unlock panel's two buttons where the picture would be.
-    if (app.controlBuy) {
-        const bool unlock = Locked(app) && !app.hasPicture && app.licensing.canBuy;
-        if (unlock) {
+    // A locked receiver shows the unlock panel's buttons where the picture would be: Buy (not
+    // when elevated: the Store does not sell to an elevated app) and the support link.
+    if (app.controlBuy || app.controlTrialHelp) {
+        const bool panel = Locked(app) && !app.hasPicture;
+        const bool unlock = panel && app.controlBuy != nullptr && app.licensing.canBuy;
+        if (panel) {
             RECT client{0, 0, width, height};
             HDC dc = GetDC(window);
             const UnlockFonts fonts(window);
             const UnlockLayout layout = LayoutUnlock(app, dc, fonts, IdleArea(app, client));
             ReleaseDC(window, dc);
-            MoveWindow(app.controlBuy, layout.buy.left, layout.buy.top, layout.buy.right - layout.buy.left,
-                       layout.buy.bottom - layout.buy.top, TRUE);
+            if (unlock) {
+                MoveWindow(app.controlBuy, layout.buy.left, layout.buy.top, layout.buy.right - layout.buy.left,
+                           layout.buy.bottom - layout.buy.top, TRUE);
+            }
+            if (app.controlTrialHelp) {
+                MoveWindow(app.controlTrialHelp, layout.help.left, layout.help.top, layout.help.right - layout.help.left,
+                           layout.help.bottom - layout.help.top, TRUE);
+            }
         }
-        ShowWindow(app.controlBuy, unlock ? SW_SHOWNA : SW_HIDE);
+        if (app.controlBuy) {
+            ShowWindow(app.controlBuy, unlock ? SW_SHOWNA : SW_HIDE);
+        }
+        if (app.controlTrialHelp) {
+            ShowWindow(app.controlTrialHelp, panel ? SW_SHOWNA : SW_HIDE);
+        }
     }
     RECT client{0, 0, width, height};
     const RECT idle = IdleArea(app, client);
@@ -2121,11 +2245,19 @@ void LayoutControls(App& app, int width, int height) {
         const NetworkCard card = LayoutNetworkCard(app, dc, font, idle);
         DeleteObject(font);
         ReleaseDC(window, dc);
+        const bool help = card.shown && card.help.right > card.help.left;
         if (card.shown) {
             MoveWindow(app.controlNetwork, card.button.left, card.button.top, card.button.right - card.button.left,
                        card.button.bottom - card.button.top, TRUE);
         }
+        if (help) {
+            MoveWindow(app.controlNetworkHelp, card.help.left, card.help.top, card.help.right - card.help.left,
+                       card.help.bottom - card.help.top, TRUE);
+        }
         ShowWindow(app.controlNetwork, card.shown ? SW_SHOWNA : SW_HIDE);
+        if (app.controlNetworkHelp) {
+            ShowWindow(app.controlNetworkHelp, help ? SW_SHOWNA : SW_HIDE);
+        }
     }
     // On the idle screen, with the guide closed, offer it.
     const bool offerGuide = chrome && OfferGuide(app, idle);
@@ -2353,6 +2485,29 @@ void OpenShell(App& app, const wchar_t* what, const std::wstring& target) {
     }
 }
 
+// Whether `point`, in the main window's client coordinates, is on the visible status bar. The
+// status bar is a static without SS_NOTIFY, so its clicks and cursor arrive at the main window.
+bool OnStatusBar(const App& app, POINT point) {
+    if (!app.controlStatus || !IsWindowVisible(app.controlStatus)) {
+        return false;
+    }
+    RECT bar{};
+    GetWindowRect(app.controlStatus, &bar);
+    MapWindowPoints(nullptr, app.window, reinterpret_cast<POINT*>(&bar), 2);
+    return PtInRect(&bar, point) != FALSE;
+}
+
+// The same, while the status bar is the "Phone connected" link.
+bool OnStatusLink(const App& app, POINT point) {
+    return StatusLinkUp(app) && OnStatusBar(app, point);
+}
+
+// A help link the person clicked: the support page at `step`'s section (HelpLink).
+void OpenHelpLink(App& app, const wchar_t* step) {
+    LOGI("[HELP] the person clicked the support link for step %ls", step);
+    OpenShell(app, L"support page", HelpLink(step));
+}
+
 void OnCommand(App& app, UINT id) {
     // Bluetooth control is not running while the Store license is inactive (or, for a
     // few seconds at launch, not yet known), so pairing, choosing and Home wait.
@@ -2412,12 +2567,44 @@ void OnCommand(App& app, UINT id) {
         if (app.selfTestMenu) { SyncMenu(app); LogMenu(app.menu, L""); }
         return;
     }
+    if (id==kPersonCommand) {
+        // Any program running as this user can post it, so it acts only in a self-test.
+        if (app.selfTestMenu) { app.personInputTick = GetTickCount64(); LOGI("[CONTROL] self-test: person input simulated"); }
+        return;
+    }
     if (id==kExpireCommand) {
         // Acts only on a simulated license: any program running as this user can post it.
         if (!app.licensing.store.SimulateExpiry()) LOGW("[LICENSE] command %u ignored: no simulated license", id);
         return;
     }
+    if (id==kConnectedCommand) {
+        // Any program running as this user can post it, so it acts only in a self-test.
+        if (app.selfTestMenu && SelfTesting(app)) {
+            app.connectedLinePending = true;
+            app.connectedLineUntil = 0;
+            LOGI("[HELP] self-test: first control simulated; the 'Phone connected' link is due");
+        }
+        return;
+    }
     if (id==kNetworkControl) { OpenShell(app, L"network settings", network_check::Advise(app.network).settingsUri); return; }
+    if (id==kTrialHelpControl) { OpenHelpLink(app, help_link::kTrialEnded); return; }
+    if (id==kNetworkHelpControl) { OpenHelpLink(app, help_link::kNetworkPublic); return; }
+    if (id >= static_cast<UINT>(kGuideHelpFirst) && id < static_cast<UINT>(kGuideHelpFirst) + static_cast<UINT>(Guide::Help::Count)) {
+        // The guide shows the adapter link only when the adapter cannot control a phone.
+        OpenHelpLink(app, help_link::GuideStep(static_cast<Guide::Help>(id - kGuideHelpFirst),
+                                               app.adapter == bluetooth_check::Adapter::NoPeripheral));
+        return;
+    }
+    if (id==kStatusControl) {
+        // A click on the status bar (WM_LBUTTONUP below): a link only while it shows the
+        // one-time "Phone connected" line. Opening it ends the line, so it opens once.
+        if (StatusLinkUp(app)) {
+            app.connectedLineUntil = 1;  // ended; still non-zero, so the line is not due again in this run
+            app.statusLinkOpenedTick = GetTickCount64();
+            OpenHelpLink(app, help_link::kConnected);
+        }
+        return;
+    }
     Settings& settings = app.settings;
     // These settings take effect on a fresh service, which ends a session in progress.
     const auto restart = [&](bool video, const wchar_t* what = L"The setting was applied") {
@@ -2432,6 +2619,12 @@ void OnCommand(App& app, UINT id) {
         LOGI("[CFG] SetVideoQualityName('%ls')", settings.videoQuality.c_str());
         settings.Save();
         restart(false);
+        return;
+    }
+    if (id >= IDM_AGENT_WAIT_FIRST && id < IDM_AGENT_WAIT_FIRST + std::size(kAgentWaits)) {
+        settings.agentWaitSeconds = kAgentWaits[id - IDM_AGENT_WAIT_FIRST].seconds;
+        LOGI("[CONTROL] agent wait after the person's input: %d s", settings.agentWaitSeconds);
+        settings.Save();
         return;
     }
     switch (id) {
@@ -2522,7 +2715,7 @@ void OnCommand(App& app, UINT id) {
         ShowAbout(app);
         break;
     case IDM_SUPPORT:
-        OpenShell(app, L"support page", AIRWINDOWS_SUPPORT_URL);
+        OpenHelpLink(app, help_link::kHelpMenu);
         break;
     case IDM_BUY_APP:
         BuyApp(app);
@@ -2546,7 +2739,12 @@ void UpdateControlUi(App& app) {
     if(state.pairs!=app.settings.controlPairs){app.settings.controlPairs=state.pairs;saveSettings=true;}
     if(state.focused){
         app.lastFocusedTick=GetTickCount64();
-        if(!app.settings.setupControlled){app.settings.setupControlled=true;saveSettings=true;}
+        if(!app.settings.setupControlled){
+            app.settings.setupControlled=true;saveSettings=true;
+            if(!app.settings.connectedLinkShown){
+                LOGI("[HELP] the phone was controlled for the first time; the 'Phone connected' link is due");
+            }
+        }
     }
     // A mirror session in which the phone had the keyboard and mouse counts toward the rating line.
     if(app.rateNudge.Observe(app.mirrorRunning,state.focused)){
@@ -2576,10 +2774,32 @@ void UpdateControlUi(App& app) {
     const std::wstring locked=Locked(app) ? L"The free trial has ended. Mirroring and Bluetooth control are off." : L"";
     // Until Bluetooth control has done anything, an adapter that cannot control a phone is the news.
     const std::wstring adapter=AdapterNotice(app);
-    // The rating line: once ever, for 15 s, only on a status bar with nothing more important on it.
+    // The rating line: once ever, for 15 s, only on a status bar with nothing more important on it,
+    // and only while the person is looking at PhonePort: with another window in front, the line
+    // would be spent unseen.
     const ULONGLONG now=GetTickCount64();
-    const bool quiet=!toast && locked.empty() && !state.focused && adapter.empty() && !app.fullscreen;
-    if(app.rateNudgeUntil==0 && app.rateNudge.Due(RateOffered(app),app.licensing.state,quiet)){
+    const bool front=GetForegroundWindow()==app.window;
+    const bool connectedUp=now<app.connectedLineUntil;
+    const bool quiet=!toast && locked.empty() && !state.focused && adapter.empty() && !app.fullscreen && !connectedUp;
+    if(app.rateNudgeUntil==0 && !front && !app.rateWaitLogged && app.rateNudge.Due(RateOffered(app),app.licensing.state,quiet)){
+        app.rateWaitLogged=true;
+        LOGI("[RATING] the one-time line is due; it waits until the PhonePort window is in front");
+    }
+    // The "Phone connected" link: once ever, at the first quiet moment with PhonePort in front
+    // after the phone has been controlled (in this run or an earlier one).
+    const bool connectedDue=app.connectedLineUntil==0 &&
+        ((app.settings.setupControlled && !app.settings.connectedLinkShown) || app.connectedLinePending);
+    if(connectedDue && quiet && front && now>=app.rateNudgeUntil){
+        app.connectedLinePending=false;app.connectedLineUntil=now+kConnectedLineMs;
+        LOGI("[HELP] showing the one-time 'Phone connected' link in the status bar for %lu s",kConnectedLineMs/1000);
+        if (SelfTesting(app)) {
+            LOGI("[HELP] self-test: ConnectedLinkShown not saved");
+        } else {
+            app.settings.connectedLinkShown = true;
+            saveSettings = true;
+        }
+    }
+    if(app.rateNudgeUntil==0 && app.rateNudge.Due(RateOffered(app),app.licensing.state,quiet && front && now>=app.connectedLineUntil)){
         app.rateNudge.shown=true;app.rateNudgeUntil=now+kRateNudgeMs;
         LOGI("[RATING] showing the one-time line pointing to Help > Rate PhonePort");
         if (SelfTesting(app)) {
@@ -2594,8 +2814,10 @@ void UpdateControlUi(App& app) {
         app.settings.Save();
     }
     const bool nudge=now<app.rateNudgeUntil;
+    const bool connected=now<app.connectedLineUntil;
     const std::wstring text=toast ? app.toast : !locked.empty() ? locked : state.focused ? L"Controlling iPhone - click elsewhere to return"
-        : nudge ? std::wstring(kRateNudgeText) : !adapter.empty() ? adapter : Utf8ToWide(state.message);
+        : connected ? std::wstring(kConnectedText) : nudge ? std::wstring(kRateNudgeText) : !adapter.empty() ? adapter
+        : Utf8ToWide(state.message);
     const std::wstring detail=StatusDetail(app);
     const std::wstring clock=RecordClock(app);
     const std::wstring trial=TrialLabel(app);
@@ -2696,6 +2918,35 @@ void PasteToPhone(HWND window,App& app){
     app.control.SubmitText(typed.text);
 }
 
+// Whether a message from the queue is the person's own mouse or keyboard input, for the agent
+// wait (Receiver > Agent wait after my input). iosctl's background input is posted to the window,
+// and a posted message has no input source. A device has one, and so does input another program
+// injects with SendInput, which counts as the person's (remote desktop, a pen tool, iosctl
+// --foreground). A press or key always counts. A pointer that only moves counts while PhonePort
+// is the front window: crossing the window on the way elsewhere is not using the phone. Windows
+// also sends a move when a window changes under a resting pointer; the position tells them apart.
+bool IsPersonInput(const MSG& message, HWND mainWindow, POINT& lastMove) {
+    const UINT m = message.message;
+    const bool press = m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN || m == WM_XBUTTONDOWN ||
+                       m == WM_NCLBUTTONDOWN || m == WM_NCRBUTTONDOWN || m == WM_MOUSEWHEEL ||
+                       m == WM_KEYDOWN || m == WM_SYSKEYDOWN;
+    if (!press) {
+        if (m != WM_MOUSEMOVE || GetForegroundWindow() != mainWindow) {
+            return false;
+        }
+        const bool moved = message.pt.x != lastMove.x || message.pt.y != lastMove.y;
+        lastMove = message.pt;
+        if (!moved) {
+            return false;
+        }
+    }
+    INPUT_MESSAGE_SOURCE source{};
+    if (!GetCurrentInputMessageSource(&source)) {
+        return false;
+    }
+    return source.originId == IMO_HARDWARE || source.originId == IMO_INJECTED;
+}
+
 LRESULT CALLBACK VideoWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if(g_app){
         if(message==WM_SETFOCUS)g_app->control.Focus(true);
@@ -2786,6 +3037,21 @@ LRESULT CALLBACK VideoWindowProc(HWND window, UINT message, WPARAM wParam, LPARA
         if(message==WM_APP_IOSCTL_INPUT){
             if(wParam==0)return kIosctlInputReply;
             if(wParam==3 && lParam==0)return kIosctlInputReply;
+            if(wParam==4){
+                const ULONGLONG idle=g_app->personInputTick
+                    ?std::min<ULONGLONG>(GetTickCount64()-g_app->personInputTick,kIosctlNoPersonInput-1):kIosctlNoPersonInput;
+                return static_cast<LRESULT>(kIosctlPersonReply|(static_cast<ULONGLONG>(g_app->settings.agentWaitSeconds)<<32)|idle);
+            }
+            // A question only: no input, no focus, and not the agent's input for the agent wait.
+            if(wParam==5 && lParam==0){
+                const ULONGLONG reply=LicenseReply(*g_app);
+                if(reply!=g_app->lastLicenseReply){
+                    g_app->lastLicenseReply=reply;
+                    LOGI("[LICENSE] iosctl asked for the license: kind %llu, days %llu (reply 0x%016llX)",
+                         (reply>>8)&0xFF,reply&0xFF,reply);
+                }
+                return static_cast<LRESULT>(reply);
+            }
             // iosctl gives this window the focus first, which turns phone control on.
             if(GetFocus()!=window)return 0;
             g_app->wheel.Reset();
@@ -2953,9 +3219,43 @@ LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
         ShowAppMenu(*app, nullptr, point);
         return 0;
     }
-    case WM_LBUTTONDBLCLK:
-        ToggleFullscreen(*app);
+    case WM_LBUTTONDOWN:
+        // The status bar's link opens on a release only when the press began on it.
+        app->statusLinkPressed = OnStatusLink(*app, POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+        break;
+    case WM_LBUTTONDBLCLK: {
+        app->statusLinkPressed = false;
+        // The first click of a double click on the status bar's link opened it and ended the
+        // line. The second click neither opens it again (no press on a link) nor goes full screen.
+        const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        const bool justOpened = app->statusLinkOpenedTick &&
+                                GetTickCount64() - app->statusLinkOpenedTick <= GetDoubleClickTime() &&
+                                OnStatusBar(*app, point);
+        if (!justOpened && !OnStatusLink(*app, point)) {
+            ToggleFullscreen(*app);
+        }
         return 0;
+    }
+    case WM_LBUTTONUP: {
+        const bool pressed = app->statusLinkPressed;
+        app->statusLinkPressed = false;
+        if (pressed && OnStatusLink(*app, POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
+            OnCommand(*app, kStatusControl);
+            return 0;
+        }
+        break;
+    }
+    case WM_SETCURSOR:
+        if (reinterpret_cast<HWND>(wParam) == window && LOWORD(lParam) == HTCLIENT) {
+            POINT point{};
+            GetCursorPos(&point);
+            ScreenToClient(window, &point);
+            if (OnStatusLink(*app, point)) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+        }
+        break;
     case WM_MOUSEMOVE:
         app->lastMouseMove = GetTickCount();
         SetCursorHidden(*app, false);
@@ -3473,6 +3773,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     app.controlNetwork=CreateWindowExW(0,L"BUTTON",L"Open network settings",WS_CHILD|BS_OWNERDRAW,0,0,1,1,app.window,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(kNetworkControl)),instance,nullptr);
     ui::TrackHover(app.controlNetwork,ui::kPanel);
+    // Help links: each opens the support page only when the person clicks it.
+    app.controlNetworkHelp=CreateWindowExW(0,L"BUTTON",L"Get help with this step",WS_CHILD|BS_OWNERDRAW,0,0,1,1,app.window,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(kNetworkHelpControl)),instance,nullptr);
+    ui::TrackHover(app.controlNetworkHelp,ui::kPanel);
     app.controlStatus=CreateWindowExW(0,L"STATIC",L"Bluetooth control disconnected",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,
         app.window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(kStatusControl)),instance,nullptr);
     app.lastControlStatus=L"Bluetooth control disconnected";
@@ -3482,12 +3786,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         app.controlBuy=CreateWindowExW(0,L"BUTTON",L"Buy in Microsoft Store",WS_CHILD|BS_OWNERDRAW,0,0,1,1,app.window,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDM_BUY_APP)),instance,nullptr);
         ui::TrackHover(app.controlBuy,ui::kSurface);
+        app.controlTrialHelp=CreateWindowExW(0,L"BUTTON",L"Questions? Open PhonePort support",WS_CHILD|BS_OWNERDRAW,0,0,1,1,
+            app.window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(kTrialHelpControl)),instance,nullptr);
+        ui::TrackHover(app.controlTrialHelp,ui::kSurface);
     }
     Guide::Commands guideCommands;
     guideCommands.pair=kPairControl;
     guideCommands.firstPhone=kPeerFirst;
     guideCommands.close=kGuideCloseControl;
     guideCommands.network=kNetworkControl;
+    guideCommands.firstHelp=kGuideHelpFirst;
     if(!app.guide.Create(app.window,instance,guideCommands)){
         LOGW("[UI] the setup guide could not be created (error %lu)",GetLastError());
     }
@@ -3591,6 +3899,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
 
     MSG message;
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (IsPersonInput(message, app.window, app.personMovePoint)) {
+            const ULONGLONG now = GetTickCount64();
+            // One line per burst of use, not one per mouse move.
+            if (!app.personInputTick || now - app.personInputTick > 5000) {
+                LOGI("[CONTROL] the person is using the PhonePort window; agent wait %d s", app.settings.agentWaitSeconds);
+            }
+            app.personInputTick = now;
+        }
         // F8, F9 and F11 work wherever the keyboard is, including on the phone picture.
         if (app.accelerators && TranslateAcceleratorW(app.window, app.accelerators, &message)) {
             continue;

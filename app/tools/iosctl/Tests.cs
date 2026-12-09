@@ -91,6 +91,12 @@ static class Tests {
         Check(ToolError(server,"phoneport_batch","{\"commands\":\"down 1 2\"}").Contains("matching up"),"MCP batch pre-validates unbalanced down before contacting receiver");
         Check(ToolError(server,"phoneport_screenshot","{\"format\":\"gif\"}").Contains("jpeg or png"),"MCP screenshot refuses an unknown format");
         Check(ToolError(server,"phoneport_screenshot","{}").Contains("must not look for a receiver"),"an MCP tool failure is a result the agent can read, not a protocol error");
+        {var failed=Member(Rpc(server,"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"phoneport_screenshot\",\"arguments\":{}}}"),"result");
+         var content=(object[])failed["content"];
+         var facts=(Dictionary<string,object>)McpServer.Json.DeserializeObject((string)((Dictionary<string,object>)content[content.Length-1])["text"]);
+         Check((string)facts["next"]==McpServer.FailureNext(LicenseState.Unknown),"a failure whose receiver cannot be asked about its licence keeps the setup advice");}
+        {var status=(Dictionary<string,object>)((object[])Member(Rpc(server,"{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/list\"}"),"result")["tools"])[0];
+         Check((string)status["name"]=="phoneport_status" && ((string)status["description"]).Contains("trial_ended"),"phoneport_status says it reports the licence state");}
         Check(McpServer.Shown(1170,2532,1280)==new Size(591,1280) && McpServer.Shown(100,200,1280)==new Size(100,200),"MCP screenshots shrink to the size limit and never enlarge");
         Check(McpServer.Native(0,591,1170,"x")=="0.49" && McpServer.Native(590,591,1170,"x")=="1168.51","MCP coordinates map to the phone pixel under the screenshot pixel");
         Reject(()=>McpServer.Native(591,591,1170,"x"),"MCP coordinate past the screenshot edge");
@@ -107,6 +113,88 @@ static class Tests {
         Reject(()=>new Plan(fullBatch,false),"user batch stays capped at 64 commands");
         Reject(()=>new Plan(new List<string[]>{new string[0]}),"empty word list");
         Reject(()=>new Plan(new List<string[]>{new[]{"wait","10"},new[]{"wake"}}),"batch rules apply to a batch built from words");
+    }
+    // The licence answer to wParam 5, built as the receiver builds it.
+    static long Licence(int kind,int days,long reserved=0) { return (LicenseState.Tag<<32)|(reserved<<16)|((long)(uint)kind<<8)|(long)(uint)days; }
+    // From 1.0.5 the receiver reports its licence state; an agent is told it as plain facts.
+    static void LicenseChecks() {
+        Check(LicenseState.Tag==0x5050304CL && Licence(LicenseState.Full,LicenseState.DaysUnknown)==0x5050304C000002FFL,"the licence answer carries 0x5050304C in its high 32 bits, the kind in bits 8 to 15 and days in bits 0 to 7");
+        Check(LicenseState.Parse(Licence(LicenseState.Pending,LicenseState.DaysUnknown)).Name=="unknown","kind 0: a packaged run still waiting for the Store is unknown");
+        Check(LicenseState.Parse(Licence(LicenseState.NotStore,LicenseState.DaysUnknown)).Name=="no_store_licence","kind 1: not a Store copy");
+        Check(LicenseState.Parse(Licence(LicenseState.Full,LicenseState.DaysUnknown)).Name=="full","kind 2: bought");
+        Check(LicenseState.Parse(Licence(LicenseState.Trial,9)).Name=="trial" && LicenseState.Parse(Licence(LicenseState.Trial,9)).DaysLeft==9,"kind 3: a trial with its days left");
+        Check(LicenseState.Parse(Licence(LicenseState.Inactive,LicenseState.DaysUnknown)).Ended,"kind 4: the trial has ended");
+        Check(LicenseState.Parse(Licence(5,3)).Name=="unknown" && LicenseState.Parse(Licence(0xFF,3)).Name=="unknown","a kind this iosctl does not know is unknown");
+        Check(LicenseState.Parse(0).Name=="unknown","a zero answer, from a receiver older than 1.0.5, is unknown");
+        Check(LicenseState.Parse(Desktop.InputReply).Name=="unknown" && LicenseState.Parse(Desktop.PersonReply|(10L<<32)|4200L).Name=="unknown"
+            && LicenseState.Parse((0x5050304DL<<32)|((long)LicenseState.Full<<8)).Name=="unknown" && LicenseState.Parse(unchecked((long)0xFFFFFFFFFFFFFFFFUL)).Name=="unknown",
+            "an answer without the tag is unknown");
+        Check(LicenseState.Parse(Licence(LicenseState.Full,LicenseState.DaysUnknown,0xABCC)).Name=="full"
+            && LicenseState.Parse(Licence(LicenseState.Trial,7,0xFFFE)).DaysLeft==7 && LicenseState.Parse(Licence(LicenseState.Trial,7,0xFFFE)).CanBuy
+            && LicenseState.Parse(Licence(LicenseState.Trial,7,0xFFFE)).Note()==LicenseState.Parse(Licence(LicenseState.Trial,7)).Note(),"non-zero reserved bits 17 to 31 are ignored");
+        // Bit 16: this copy runs as administrator and hides its Buy item (main.cpp, LayoutUnlock).
+        Check(LicenseState.NoBuyBit==0x10000L && !LicenseState.Parse(Licence(LicenseState.Trial,3,1)).CanBuy && LicenseState.Parse(Licence(LicenseState.Trial,3)).CanBuy,"bit 16 says this copy cannot offer Buy");
+        foreach(int days in new[]{0,1,5,254}) {
+            string plain=LicenseState.Parse(Licence(LicenseState.Trial,days)).Note(),admin=LicenseState.Parse(Licence(LicenseState.Trial,days,1)).Note();
+            Check(plain.EndsWith(" "+LicenseState.BuyWhere,StringComparison.Ordinal) && admin==plain.Substring(0,plain.Length-LicenseState.BuyWhere.Length)+LicenseState.BuyAsAdministrator,
+                "trial with "+days+" days, running as administrator: the line says why Buy is hidden instead of pointing at it");
+        }
+        Check(LicenseState.Parse(Licence(LicenseState.Trial,LicenseState.DaysUnknown,1)).Note()==null,"trial with unknown days, running as administrator: still nothing said");
+        {var admin=LicenseState.Parse(Licence(LicenseState.Inactive,LicenseState.DaysUnknown,1));
+         Check(admin.Ended && admin.EndedNext()=="The free trial has ended. Mirroring and phone control are off until PhonePort is bought. "+LicenseState.BuyAsAdministrator,"trial ended, running as administrator: the next step says why Buy is hidden");
+         Check(LicenseState.BuyAsAdministrator.Contains("running as administrator") && LicenseState.BuyAsAdministrator.Contains("Buy item is hidden")
+             && LicenseState.BuyAsAdministrator.Contains("start PhonePort without administrator rights") && LicenseState.BuyAsAdministrator.Contains("Microsoft Store does not sell to an app running as administrator")
+             && LicenseState.BuyAsAdministrator.EndsWith("then open Menu, Help, Buy PhonePort.",StringComparison.Ordinal),"the administrator line matches the receiver's own unlock-panel words");}
+        Check(LicenseState.Parse(Licence(LicenseState.Inactive,LicenseState.DaysUnknown)).EndedNext().EndsWith(LicenseState.BuyWhere,StringComparison.Ordinal),"a receiver that never sets bit 16 is told where the Buy item is");
+        var today=LicenseState.Parse(Licence(LicenseState.Trial,0));
+        Check(today.DaysLeft==0 && today.Note()=="The free trial ends today. To buy, open PhonePort's Menu, Help, Buy PhonePort.","days 0: the trial ends today");
+        Check(LicenseState.Parse(Licence(LicenseState.Trial,1)).Note()=="Free trial: 1 day left. To buy, open PhonePort's Menu, Help, Buy PhonePort.","days 1: one day left, singular");
+        Check(LicenseState.Parse(Licence(LicenseState.Trial,254)).Note()=="Free trial: 254 days left. To buy, open PhonePort's Menu, Help, Buy PhonePort.","days 254: the largest count");
+        var unsure=LicenseState.Parse(Licence(LicenseState.Trial,LicenseState.DaysUnknown));
+        Check(unsure.Name=="trial" && unsure.DaysLeft==-1 && unsure.Note()==null,"days 255: a trial whose days are unknown says nothing about them");
+        {var shown=new Dictionary<string,object>();unsure.AddTo(shown);
+         Check(shown.Count==1 && (string)shown["license"]=="trial","a trial with unknown days reports only license");
+         shown.Clear();LicenseState.Parse(Licence(LicenseState.Trial,12)).AddTo(shown);
+         Check((string)shown["license"]=="trial" && (int)shown["trial_days_left"]==12 && ((string)shown["license_note"]).StartsWith("Free trial: 12 days left.",StringComparison.Ordinal),"a trial with known days reports them and one fact line");
+         foreach(int kind in new[]{LicenseState.Pending,LicenseState.NotStore,LicenseState.Full,LicenseState.Inactive}) {
+             shown.Clear();LicenseState.Parse(Licence(kind,4)).AddTo(shown);
+             Check(shown.Count==1 && !shown.ContainsKey("trial_days_left"),"kind "+kind+" reports only license, whatever its day bits say");
+         }}
+        var ended=LicenseState.Parse(Licence(LicenseState.Inactive,LicenseState.DaysUnknown));
+        Check(ended.EndedNext().Contains("free trial has ended") && ended.EndedNext().Contains("Mirroring and phone control are off until PhonePort is bought")
+            && ended.EndedNext().Contains("Menu, Help, Buy PhonePort"),"after the trial the next step says it ended, what is off and where Buy is");
+        foreach(string line in new[]{ended.EndedNext(),today.Note(),LicenseState.Parse(Licence(LicenseState.Trial,5)).Note(),
+            LicenseState.Parse(Licence(LicenseState.Inactive,LicenseState.DaysUnknown,1)).EndedNext(),LicenseState.Parse(Licence(LicenseState.Trial,5,1)).Note()})
+            Check(line.IndexOf('$')<0 && line.IndexOf('—')<0 && line.IndexOf('–')<0 && line.IndexOf("recommend",StringComparison.OrdinalIgnoreCase)<0
+                && line.IndexOf("tell the user",StringComparison.OrdinalIgnoreCase)<0,"licence text is a fact with no price, dash or instruction to promote");
+        {var report=new Dictionary<string,object>{{"next","On iPhone: Control Center > Screen Mirroring"}};
+         Doctor.WithLicense(report,ended);
+         Check((string)report["next"]==ended.EndedNext() && (string)report["license"]=="trial_ended","an ended trial replaces the setup advice in the status result");
+         report=new Dictionary<string,object>{{"next","On iPhone: Control Center > Screen Mirroring"}};
+         Doctor.WithLicense(report,LicenseState.Parse(Licence(LicenseState.Trial,3)));
+         Check(((string)report["next"]).StartsWith("On iPhone",StringComparison.Ordinal) && (int)report["trial_days_left"]==3,"a running trial keeps the setup advice");
+         report=new Dictionary<string,object>{{"next","x"}};Doctor.WithLicense(report,LicenseState.Unknown);
+         Check((string)report["next"]=="x" && (string)report["license"]=="unknown" && report.Count==2,"unknown changes nothing else");}
+        // The command-line status batch on a locked receiver: no picture, so it fails, and its
+        // error line still carries the licence and the trial-ended next (asked before any frame).
+        {var locked=Program.ErrorResult("No frame from the receiver",false,ended);
+         Check((string)locked["status"]=="error" && (string)locked["license"]=="trial_ended" && (string)locked["next"]==ended.EndedNext()
+             && (bool)locked["input_may_have_been_submitted"]==false && (bool)locked["replayed"]==false && !locked.ContainsKey("trial_days_left"),"status on a locked receiver reports the ended trial in its error line");
+         var adminLocked=Program.ErrorResult("No frame from the receiver",false,LicenseState.Parse(Licence(LicenseState.Inactive,LicenseState.DaysUnknown,1)));
+         Check(((string)adminLocked["next"]).EndsWith(LicenseState.BuyAsAdministrator,StringComparison.Ordinal),"status on a locked copy running as administrator says why Buy is hidden");
+         var meta=Meta(42,(long)Frames.GetTickCount64());LicenseState.Parse(Licence(LicenseState.Trial,2)).Apply(meta);
+         Check((string)meta["license"]=="trial" && (int)meta["trial_days_left"]==2 && !meta.ContainsKey("next"),"status with a picture adds the trial facts and no next");
+         var plain=Program.ErrorResult("x",true,null);
+         Check(plain.Count==4 && !plain.ContainsKey("license") && (bool)plain["input_may_have_been_submitted"],"a batch without status keeps its error line as it was");}
+        Check(McpServer.FailureNext(ended)=="Nothing was sent to the phone. "+ended.EndedNext()
+            && McpServer.FailureNext(LicenseState.Unknown).Contains("Call phoneport_status for the next setup step")
+            && McpServer.FailureNext(LicenseState.Parse(Licence(LicenseState.Full,LicenseState.DaysUnknown))).Contains("Call phoneport_status"),
+            "a tool failure's next names the ended trial, and setup advice otherwise");
+        LicenseState.Quiet=true; // asks processes that have no PhonePort window on purpose
+        try {
+            Check(LicenseState.ReferenceEquals(Desktop.AskLicense(Process.GetCurrentProcess().Id),LicenseState.Unknown)
+                && LicenseState.ReferenceEquals(Desktop.AskLicense(0x7FFFFFF0),LicenseState.Unknown),"a process without a PhonePort window is not asked and reads as unknown");
+        } finally { LicenseState.Quiet=false; }
     }
     static void PipeRoundTrip(bool stall,bool retained=false,bool inspect=false,bool save=false,bool mcp=false) {
         int pid=Process.GetCurrentProcess().Id;Exception error=null;
@@ -199,6 +287,18 @@ static class Tests {
             && Desktop.MouseMessage(Desktop.RightDown)==0x204 && Desktop.MouseMessage(Desktop.RightUp)==0x205 && Desktop.MouseMessage(64)==0,"pointer events map to their window messages");
         Check(Desktop.PersonHasPhone(true,0) && Desktop.PersonHasPhone(true,6000) && Desktop.PersonHasPhone(true,Desktop.PersonHoldMs-1),"PhonePort in front and a person at the PC: scripted input stands back");
         Check(!Desktop.PersonHasPhone(false,0) && !Desktop.PersonHasPhone(true,Desktop.PersonHoldMs) && !Desktop.PersonHasPhone(true,-5),"another window in front, or nobody at the PC for a minute: scripted input may run");
+        // From 1.0.5 the receiver reports the wait its owner chose and their last input to its window.
+        {long idle;int wait;
+         Check(Desktop.ParsePerson(Desktop.PersonReply|(10L<<32)|4200L,out idle,out wait) && idle==4200 && wait==10000,"the receiver's answer carries the wait and the time since the person's input");
+         Check(Desktop.ParsePerson(Desktop.PersonReply|Desktop.NoPersonInput,out idle,out wait) && idle==-1 && wait==0,"no person input in this run, wait off");
+         Check(!Desktop.ParsePerson(0,out idle,out wait) && !Desktop.ParsePerson(Desktop.InputReply,out idle,out wait),"an older receiver's answer is not read as the person's state");
+         Check(Desktop.ParsePerson(Desktop.PersonReply|(0xFFFFL<<32)|1L,out idle,out wait) && wait==3600000,"an absurd wait is capped at an hour");}
+        Check(Desktop.PersonHasPhone(true,4200,10000) && !Desktop.PersonHasPhone(true,10000,10000) && !Desktop.PersonHasPhone(false,4200,10000),"the chosen wait holds an agent back only while PhonePort is in front");
+        Check(!Desktop.PersonHasPhone(true,0,0) && !Desktop.PersonHasPhone(true,-1,10000),"wait off, or a window nobody has used: an agent may act at once");
+        Check(Desktop.PersonTookPhone(300,2000) && !Desktop.PersonTookPhone(2500,2000) && !Desktop.PersonTookPhone(-1,2000),"input to the window after a batch began stops it, whatever the wait");
+        {string held=Desktop.HeldMessage(4200,10000);
+         Check(held.Contains("someone is using the phone") && held.Contains("used 4 s ago") && held.Contains("for 10 s") && held.Contains("about 6 s"),"a held-back agent is told how long to wait");}
+        LicenseChecks();
         int released=0;
         Reject(()=>Desktop.WithRelease(()=>{},()=>{throw new Exception("body");},()=>released++),"gesture body failure");
         Reject(()=>Desktop.WithRelease(()=>{throw new Exception("press");},()=>{},()=>released++),"partial press failure");

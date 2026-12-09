@@ -126,6 +126,14 @@ static class Doctor {
         if(candidates.Length>1)throw new InvalidOperationException("Multiple receivers are running. Close extra receivers after finishing active work, or inspect one with --doctor --pid PID. No receiver was selected.");
         return candidates[0];
     }
+    internal static Dictionary<string,object> WithLicense(Dictionary<string,object> report,LicenseState licence) { return licence.Apply(report); }
+    static Dictionary<string,object> Report(int pid,bool ready,string code,string next,List<object> receivers,string folder,string basis,string note) {
+        var report=new Dictionary<string,object>{{"command","doctor"}};
+        if(pid>0)report["pid"]=pid;
+        report["ready"]=ready;report["code"]=code;report["next"]=next;report["receivers"]=receivers;
+        report["data_folder"]=folder;report["data_folder_basis"]=basis;report["data_folder_note"]=note;report["data_folder_exists"]=Directory.Exists(folder);report["input_sent"]=false;
+        return report;
+    }
     internal static int Run(int requested) {
         var candidates=new List<int>();var receivers=new List<object>();
         foreach(string name in Receiver.ProcessNames)foreach(var p in Process.GetProcessesByName(name))using(p) {
@@ -138,22 +146,24 @@ static class Doctor {
         try{pid=Select(candidates.ToArray(),requested);}
         catch(InvalidOperationException e){
             folder=DataFolder.Resolve(0,out basis,out note);
-            Program.Output(new{command="doctor",ready=false,code="receiver_selection",next=e.Message,receivers=receivers,
-                data_folder=folder,data_folder_basis=basis,data_folder_note=note,data_folder_exists=Directory.Exists(folder),input_sent=false});return 2;
+            Program.Output(WithLicense(Report(0,false,"receiver_selection",e.Message,receivers,folder,basis,note),LicenseState.Unknown));return 2;
         }
         folder=DataFolder.Resolve(pid,out basis,out note);
         bool packaged=basis=="receiver_package";
+        // Asked whatever the frame pipe says: a locked receiver has no picture to give.
+        var licence=Desktop.AskLicense(pid);
         try {
             using(var frame=Frames.Read(pid,false,true)) {
                 var result=Assess(frame.Meta,pid,(long)Frames.GetTickCount64());
-                Program.Output(new{command="doctor",pid=pid,ready=result.ready,code=result.code,next=result.next,receivers=receivers,
-                    data_folder=folder,data_folder_basis=basis,data_folder_note=note,data_folder_exists=Directory.Exists(folder),input_sent=false});
+                Program.Output(WithLicense(Report(pid,result.ready,result.code,result.next,receivers,folder,basis,note),licence));
                 return result.ready?0:2;
             }
         }catch(Exception e) {
-            Program.Output(new{command="doctor",pid=pid,ready=false,code="frame_interface_unavailable",detail=e.Message,
-                next="Use the receiver and iosctl from the same current version. Start the receiver with frame access (--frames): "+StartHint(packaged || DataFolder.OwnFamily()!=null)+" Finish active work before restarting it.",
-                receivers=receivers,data_folder=folder,data_folder_basis=basis,data_folder_note=note,data_folder_exists=Directory.Exists(folder),input_sent=false});return 2;
+            var report=Report(pid,false,"frame_interface_unavailable",
+                "Use the receiver and iosctl from the same current version. Start the receiver with frame access (--frames): "+StartHint(packaged || DataFolder.OwnFamily()!=null)+" Finish active work before restarting it.",
+                receivers,folder,basis,note);
+            report["detail"]=e.Message;
+            Program.Output(WithLicense(report,licence));return 2;
         }
     }
 }
