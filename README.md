@@ -58,6 +58,8 @@ An agent operates the same window you do. It reads the phone image and sends des
 
 From 1.0.2, an agent host that speaks the Model Context Protocol can use the phone as tools: register `iosctl --mcp` with the host. [The iosctl guide](app/tools/iosctl/README.md#mcp-server) lists the tools and the setup line.
 
+From 1.1.0, PhonePort can also show your iPhone's notifications in a panel beside the picture, and let an agent read the same text through `iosctl --notifications`. Both switches are off until you turn them on in the Receiver menu, the iPhone asks once, and nothing is installed on the phone. See [iPhone notifications](app/NOTIFICATIONS.md).
+
 Start with [the iosctl guide](app/tools/iosctl/README.md). The helper uses the selected receiver's actual dimensions, checks input results, releases held buttons on failure and never retries a click automatically. [The Claude Code review](docs/CLAUDE-CODE-REVIEW.md) records what was integrated and what still needs a device test. Personal target maps and recipients are excluded.
 
 ## Development

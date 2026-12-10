@@ -598,6 +598,28 @@ NativeHidView NativeHidBackend::Inspect() {
     view.persistent = impl_->persistentPublication && !impl_->bound.empty();
     return view;
 }
+NativeHidSelected NativeHidBackend::SelectedPhone() const {
+    NativeHidSelected selected;
+    hstring bound;
+    { std::lock_guard<std::mutex> lock(impl_->stateMutex); bound = impl_->bound; }
+    if (bound.empty()) return selected;
+    selected.deviceId.assign(bound.c_str(), bound.size());
+    selected.fingerprint = Fingerprint(bound);
+    try {
+        const auto clients = impl_->Clients();
+        if (clients.find(bound) == clients.end()) return selected;
+        bool absolute = false;
+        for (auto client : impl_->chars.at("absolute").SubscribedClients())
+            if (client.Session().DeviceId().Id() == bound && client.Session().SessionStatus() == GattSessionStatus::Active) absolute = true;
+        // Inspect's cache: the device object it opened while this phone was subscribed.
+        auto found = impl_->peerDevices.find(bound);
+        selected.connected = absolute && found != impl_->peerDevices.end() &&
+            found->second.ConnectionStatus() == BluetoothConnectionStatus::Connected;
+    } catch (hresult_error const& error) {
+        impl_->Diagnostic("selected_phone", static_cast<uint32_t>(error.code()));
+    }
+    return selected;
+}
 std::string NativeHidBackend::Status() const {
     const auto clients = impl_->Clients();
     const auto keyboardCount = impl_->SubscriptionCount("keyboard"), mouseCount = impl_->SubscriptionCount("mouse");

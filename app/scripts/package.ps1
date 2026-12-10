@@ -62,7 +62,7 @@ foreach ($name in @('AGENTS.md','CLAUDE.md')) {
 Copy-Item -LiteralPath (Join-Path $repo 'requirements-agent.txt') -Destination $appDir
 $agentApp = Join-Path $appDir 'app'
 New-Item -ItemType Directory -Path (Join-Path $agentApp 'scripts') -Force | Out-Null
-foreach ($name in @('README.md','NATIVE-CONTROL.md','CLAUDE-CONTROL.md','FRAME-INTERFACE.md')) {
+foreach ($name in @('README.md','NATIVE-CONTROL.md','CLAUDE-CONTROL.md','FRAME-INTERFACE.md','NOTIFICATIONS.md')) {
     Copy-Item -LiteralPath (Join-Path $root $name) -Destination $agentApp
 }
 foreach ($name in @('observe-phone.py','airwindows_frames.py')) {

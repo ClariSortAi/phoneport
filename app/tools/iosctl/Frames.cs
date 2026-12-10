@@ -116,7 +116,8 @@ static class Frames {
         } catch { image.Dispose();throw; }
     }
     internal static PhoneFrame Read(int pid,bool retained=false,bool inspect=false) {
-        using(var pipe=new NamedPipeClientStream(".","AirWindows.Frames."+pid,PipeDirection.InOut,PipeOptions.Asynchronous)) {
+        // Identification: the receiver may learn who connects but can never act as this user.
+        using(var pipe=new NamedPipeClientStream(".","AirWindows.Frames."+pid,PipeDirection.InOut,PipeOptions.Asynchronous,System.Security.Principal.TokenImpersonationLevel.Identification)) {
             pipe.Connect(1200);
             uint actual;
             if(!GetNamedPipeServerProcessId(pipe.SafePipeHandle.DangerousGetHandle(),out actual) || actual!=pid) throw new InvalidDataException("Wrong frame-pipe server");

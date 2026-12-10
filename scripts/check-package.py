@@ -36,7 +36,7 @@ with zipfile.ZipFile(binary) as archive:
         "README.txt": "app/packaging/README.txt",
         **{name: name for name in (
             "AGENTS.md", "CLAUDE.md", "FOR-AGENTS.md", "requirements-agent.txt", "app/README.md",
-            "app/CLAUDE-CONTROL.md", "app/NATIVE-CONTROL.md", "app/FRAME-INTERFACE.md",
+            "app/CLAUDE-CONTROL.md", "app/NATIVE-CONTROL.md", "app/FRAME-INTERFACE.md", "app/NOTIFICATIONS.md",
             "app/scripts/observe-phone.py", "app/scripts/airwindows_frames.py",
             "app/tools/iosctl/README.md", "app/tools/iosctl/preflight.ps1",
             "app/tools/iosctl/targets.example.json", "app/tools/iosctl/DEMO-TAKE-A-PHOTO.md",
@@ -72,6 +72,8 @@ with zipfile.ZipFile(source) as archive:
         "app/src/help_link.h", "app/src/iosctl_reply.h",
         "app/src/bluetooth_check.h", "app/src/bluetooth_check.cpp", "app/src/network_check.h", "app/src/network_check.cpp",
         "app/src/crash.cpp", "app/src/crash.h",
+        "app/src/notification_server.cpp", "app/src/notification_server.h", "app/src/notification_wire.h",
+        "app/tests/notification_server_check.cpp",
         "app/src/mdnsd_win.c", "app/src/ui.cpp", "app/src/ui.h", "app/src/guide.cpp", "app/src/guide.h",
         "app/src/capture.cpp", "app/src/capture.h", "app/src/recorder.cpp", "app/src/recorder.h",
         "app/src/app-icon.svg", "app/src/app-icon-small.svg", "app/scripts/make-icon.py",
@@ -84,6 +86,9 @@ with zipfile.ZipFile(source) as archive:
         "native-ble-prototype/discovery_window.h", "native-ble-prototype/battery_level.h",
         "native-ble-prototype/subscriber_selection.h", "native-ble-prototype/peer_state.h",
         "native-ble-prototype/key_strokes.h",
+        "native-ble-prototype/ancs_client.cpp", "native-ble-prototype/ancs_client.h",
+        "native-ble-prototype/ancs_protocol.h", "native-ble-prototype/ancs_session_logic.h",
+        "native-ble-prototype/notification_store.h", "native-ble-prototype/test_ancs_protocol.cpp",
         "native-ble-prototype/LICENSE-iphone-use",
     ):
         entries = [item for item in names if item.endswith("/" + name)]

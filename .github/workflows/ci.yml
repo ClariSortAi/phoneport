@@ -47,6 +47,8 @@ jobs:
       - run: ./app/build/Release/bin/iosctl.exe --self-test
       - run: ./app/scripts/build.ps1 -Target FrameServerCheck
       - run: ./app/build/Release/bin/FrameServerCheck.exe
+      - run: ./app/scripts/build.ps1 -Target NotificationServerCheck
+      - run: ./app/build/Release/bin/NotificationServerCheck.exe
       - run: ./app/scripts/build.ps1 -Target MdnsRefreshCheck
       - run: ./app/build/Release/bin/MdnsRefreshCheck.exe
       - run: ./app/scripts/build.ps1 -Target LicenseCheck

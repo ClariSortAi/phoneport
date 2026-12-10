@@ -37,6 +37,10 @@
 #include "log.h"
 #include "media_sink.h"
 #include "network_check.h"
+#include "notification_panel.h"
+#include "notification_server.h"
+#include "notification_store.h"
+#include "notification_wire.h"
 #include "package_info.h"
 #include "rating.h"
 #include "recorder.h"
@@ -77,11 +81,13 @@ constexpr int kNetworkControl=41013;              // "Open network settings" on 
 constexpr int kTrialHelpControl=41014;            // the unlock panel's support link (help step trial-ended)
 constexpr int kNetworkHelpControl=41015;          // the idle screen network card's support link (network-public)
 constexpr int kGuideHelpFirst=41016;              // the setup guide's support links: + Guide::Help, through 41020
+constexpr int kNotifyPanelCloseControl=41021;     // the notification panel's close button
 constexpr int kPeerFirst=41100, kPeerLast=41131;  // phones in the phone button's menu and the setup guide
 constexpr int kDumpMenuCommand=41200;             // --selftest-menu: write the menu, as it would open now, to the log
 constexpr int kExpireCommand=41201;               // --selftest-license only: the simulated trial ends now
 constexpr int kPersonCommand=41202;               // --selftest-menu only: counts as the person's input to the window, now
 constexpr int kConnectedCommand=41203;            // --selftest-menu only: as if the phone was controlled for the first time, now
+constexpr int kNotifySampleCommand=41204;         // --selftest-notifications only: one more sample notification
 // Heights at 96 DPI: the button row above the picture and the status bar below it.
 constexpr int kTopBar = 52;
 constexpr int kStatusBar = 30;
@@ -101,6 +107,9 @@ constexpr UINT_PTR kLicenseTickTimer = 9;      // recounts trial days; asks the 
 constexpr UINT kLicenseTickMs = 60000;
 constexpr UINT WM_APP_ADAPTER = WM_APP + 22;   // wParam: bluetooth_check::Adapter, from the launch check
 constexpr UINT WM_APP_NETWORK = WM_APP + 23;   // background network_check::Monitor posted a result
+// The notification store changed (a record, a removal, a state, a reset). Posted by the store's
+// own thread at most every 100 ms; it carries nothing: read the store.
+constexpr UINT WM_APP_NOTIFICATIONS = WM_APP + 24;
 // iosctl's Home, keyboard shortcuts, and control text, posted to the video window (from 1.0.3).
 // wParam 0 asks whether this receiver takes them and returns kIosctlInputReply (an older receiver
 // returns 0); 1 is Home; 2 is one key press with lParam = HID usage | modifiers << 8 (key_strokes.h);
@@ -119,6 +128,10 @@ constexpr AgentWait kAgentWaits[] = {
     {0, L"&Off: an agent can act at once"}, {3, L"&3 seconds"}, {10, L"&10 seconds"},
     {30, L"3&0 seconds"}, {60, L"1 &minute"}};
 constexpr UINT_PTR kAdapterTimer = 8;          // starts the launch check once the window is up
+// The notification panel reads the store at most once per kNotifyPanelSpacingMs: a burst of
+// store changes becomes one relayout when this timer fires. Not while the window is minimized.
+constexpr UINT_PTR kNotifyPanelTimer = 10;
+constexpr ULONGLONG kNotifyPanelSpacingMs = 250;
 constexpr UINT kAdapterDelayMs = 1500;
 constexpr ULONGLONG kNetworkPollMs = 3000;     // how often the network type is read again
 constexpr ULONGLONG kFirewallPollMs = 30000;   // and the firewall rules, also after any network change
@@ -204,6 +217,8 @@ struct App {
     std::wstring statusDetail;        // right side of the status bar: stream details
     std::wstring statusClock;         // and the recording clock
     std::wstring statusMute;          // "PC sound muted" while View > Mute iPhone sound is on
+    std::wstring statusNotify;        // the notification reader's state while Show iPhone notifications is on
+    bool statusNotifyWarn = false;    // that state needs the person: drawn in the warning colour
     std::wstring captureDir;          // --capture-dir
     ULONGLONG recordStarted = 0;
     bool recording = false;
@@ -294,6 +309,25 @@ struct App {
     std::wstring selfTestNetwork;    // --selftest-network <public|private>
     HWND controlNetwork = nullptr;   // "Open network settings" on the idle screen
 
+    // iPhone notifications. The store exists while Show iPhone notifications is on and the licence
+    // allows control (the reader runs on the control thread), the pipe while Let agents read
+    // notifications is on too. Both are absent while the switches are off.
+    std::shared_ptr<NotificationStore> notifyStore;
+    NotificationServer notifyServer;
+    HMENU notificationAppsMenu = nullptr;    // Receiver > Notification apps
+    std::vector<std::string> notifyMenuApps; // app ids in the order SyncMenu listed them
+    bool selfTestNotificationsGiven = false;
+    std::wstring selfTestNotifications;      // --selftest-notifications sample|empty|consent
+    uint32_t notifySamplesPosted = 0;        // command 41204 in that self-test
+    ULONGLONG notifyExpiredAt = 0;           // the store drops records older than an hour when read: once a minute
+    // The notification panel shares the setup guide's side column; the guide shows while it is
+    // open. notifyPanelOpen: the person wants the panel (set each time a store is created).
+    NotificationPanel notifyPanel;
+    bool notifyPanelOpen = false;
+    ULONGLONG notifyPanelReadAt = 0;          // the last time the panel read the store
+    bool notifyPanelDue = false;              // a store change waits for kNotifyPanelTimer or the restore
+    bool sideWidened = false;                // the window grew for the side column and has not given it back
+
     // --selftest options
     int decoderOverride = -1;
     std::wstring selfTestVideo;
@@ -318,7 +352,7 @@ DecoderMode Decoder(const App& app) {
 bool SelfTesting(const App& app) {
     return !app.selfTestVideo.empty() || app.selfTestAudio || app.selfTestTone || app.selfTestAudioSwitch ||
            !app.selfTestCrash.empty() || app.selfTestLicenseGiven || app.selfTestBluetoothGiven ||
-           app.selfTestNetworkGiven || app.selfTestRatingGiven;
+           app.selfTestNetworkGiven || app.selfTestRatingGiven || app.selfTestNotificationsGiven;
 }
 
 // The Store says the license is not active (the trial has ended): no AirPlay, no
@@ -387,6 +421,9 @@ void RebuildFonts(App& app) {
     }
     if (app.guide.Window()) {
         app.guide.SetFonts(app.uiFont, app.uiBold, app.uiTitle, app.iconFont);
+    }
+    if (app.notifyPanel.Window()) {
+        app.notifyPanel.SetFonts(app.uiFont, app.uiBold, app.uiTitle, app.iconFont);
     }
     for (HFONT font : old) {
         if (font) {
@@ -653,9 +690,20 @@ void ToggleFullscreen(App& app) {
     InvalidateRect(window, nullptr, FALSE);
 }
 
-// Width the window gives up to the setup guide while it is open.
+// The side column beside the picture holds the setup guide or the notification panel, never
+// both: the guide shows while it is open, the panel while the person wants it, notifications
+// are on and the guide is closed.
+bool NotifyPanelShown(const App& app) {
+    return app.notifyPanelOpen && app.notifyStore && !app.guideOpen && app.notifyPanel.Window();
+}
+
+bool SideOpen(const App& app) {
+    return app.guideOpen || NotifyPanelShown(app);
+}
+
+// Width the window gives up to the side column (setup guide or notification panel) while it is open.
 int GuideWidth(const App& app) {
-    return app.guideOpen && !app.fullscreen ? Guide::Width(app.window) : 0;
+    return SideOpen(app) && !app.fullscreen ? Guide::Width(app.window) : 0;
 }
 
 int ClampSafe(int value, int lo, int hi) {
@@ -703,6 +751,15 @@ void SavePlacement(App& app) {
     } else if (!GetWindowPlacement(app.window, &placement)) {
         return;
     }
+    // The side column (notification panel or setup guide) widens the window again when it opens
+    // at the next launch, so the size saved is the window without it. This holds also when the
+    // guide took the column over from the panel that widened the window.
+    if (app.sideWidened && SideOpen(app)) {
+        const LONG panel = Guide::Width(app.window);
+        if (placement.rcNormalPosition.right - placement.rcNormalPosition.left > panel + 200) {
+            placement.rcNormalPosition.right -= panel;
+        }
+    }
     Settings& settings = app.settings;
     settings.windowLeft = placement.rcNormalPosition.left;
     settings.windowTop = placement.rcNormalPosition.top;
@@ -731,7 +788,7 @@ bool RestorePlacement(App& app) {
 
 // The menu is not attached to the window as a bar. The Menu button, a
 // right-click outside the picture and the Alt key all show it as a popup.
-HMENU BuildMenu() {
+HMENU BuildMenu(HMENU& notificationApps) {
     HMENU bar = CreateMenu();
 
     HMENU receiver = CreatePopupMenu();
@@ -744,6 +801,12 @@ HMENU BuildMenu() {
         AppendMenuW(agentWait, MF_STRING, IDM_AGENT_WAIT_FIRST + static_cast<UINT>(i), kAgentWaits[i].label);
     }
     AppendMenuW(receiver, MF_POPUP, reinterpret_cast<UINT_PTR>(agentWait), L"A&gent wait after my input");
+    // iPhone notifications, both off by default. SyncMenu fills Notification apps.
+    AppendMenuW(receiver, MF_STRING, IDM_SHOW_NOTIFICATIONS, L"Show iPhone &notifications");
+    AppendMenuW(receiver, MF_STRING, IDM_SHARE_NOTIFICATIONS, L"Let agents rea&d notifications…");
+    notificationApps = CreatePopupMenu();
+    AppendMenuW(notificationApps, MF_STRING, IDM_NOTIFICATION_APPS, L"&All apps");
+    AppendMenuW(receiver, MF_POPUP, reinterpret_cast<UINT_PTR>(notificationApps), L"Notification a&pps");
     AppendMenuW(receiver, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(receiver, MF_STRING, IDM_EXIT, L"E&xit");
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(receiver), L"&Receiver");
@@ -782,6 +845,7 @@ HMENU BuildMenu() {
     AppendMenuW(view, MF_STRING, IDM_FIT_WINDOW, L"Fit &window to video");
     AppendMenuW(view, MF_STRING, IDM_ALWAYS_ON_TOP, L"Always on &top");
     AppendMenuW(view, MF_STRING, IDM_SHOW_STATUS, L"Stream &details in status bar");
+    AppendMenuW(view, MF_STRING, IDM_NOTIFICATIONS_PANEL, L"&Notifications panel");
     AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(view, MF_STRING, IDM_MUTE_SOUND, L"&Mute iPhone sound");
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(view), L"Vie&w");
@@ -793,6 +857,344 @@ HMENU BuildMenu() {
     AppendMenuW(help, MF_STRING, IDM_ABOUT, L"&About PhonePort");
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(help), L"&Help");
     return bar;
+}
+
+// ---------------------------------------------------------------------------
+// iPhone notifications: Receiver > Show iPhone notifications, Let agents read notifications…,
+// Notification apps. Nothing here runs, and nothing is logged, while both switches are off.
+// ---------------------------------------------------------------------------
+
+// The reader's log lines: they already start with "[NOTIFY] " and hold no notification text.
+void NotifyLog(const char* level, const std::string& line) {
+    if (level && level[0] == 'E') {
+        LOGE("%s", line.c_str());
+    } else if (level && level[0] == 'W') {
+        LOGW("%s", line.c_str());
+    } else {
+        LOGI("%s", line.c_str());
+    }
+}
+
+// --selftest-notifications: no Bluetooth reader; the store gets a state and, for "sample", the
+// sample records (each carries the ZQXSAMPLE marker), one of them removed again.
+void FillSelfTestNotifications(App& app) {
+    NotificationStore& store = *app.notifyStore;
+    const bool consent = app.selfTestNotifications == L"consent";
+    store.SetState(consent ? NotifyState::ConsentNeeded : NotifyState::SelfTest);
+    size_t live = 0;
+    if (app.selfTestNotifications == L"sample") {
+        auto samples = notify_wire::SampleRecords();
+        live = samples.size() - 1;
+        for (auto& record : samples) store.Publish(std::move(record), GetTickCount64());
+        store.MarkRemoved(notify_wire::kSampleRemovedUid, GetTickCount64());
+    }
+    LOGI("[NOTIFY] self-test (%ls): no Bluetooth reader; state %s; %zu sample notifications%s",
+         app.selfTestNotifications.c_str(), notify::StateName(store.State()), live, live ? ", 1 removed" : "");
+}
+
+void ResizeForSide(App& app, bool wasOpen);
+void RefreshNotifyPanel(App& app);
+void RelayoutWindow(App& app);
+void SetNotifyPanelOpen(App& app, bool open);
+
+// Starts and stops the reader, its store and the local pipe as the two switches and the licence
+// ask: the store and reader need Show iPhone notifications and a licence that allows control; the
+// pipe also needs Let agents read notifications. A store that goes away is wiped first.
+void ApplyNotifications(App& app) {
+    const bool wasSide = SideOpen(app);
+    const bool selfTest = app.selfTestNotificationsGiven;
+    const bool show = app.settings.showNotifications && app.serviceStarted && !app.shutDown;
+    // Sharing also needs the explanation to have been accepted (a copied or hand-edited
+    // settings.ini cannot skip it); --selftest-notifications sets both in memory.
+    const bool share = show && app.settings.shareNotifications && app.settings.notificationsExplained;
+    if (!share && app.notifyServer.Running()) {
+        app.notifyServer.Stop();
+        LOGI("[NOTIFY] agents can no longer read notifications: the pipe is removed");
+    }
+    if (!show && app.notifyStore) {
+        if (!selfTest) {
+            app.control.ShowNotifications(nullptr);
+        }
+        app.notifyStore->Reset();  // wipes the text now; the reader's reference ends with the reader
+        app.notifyStore.reset();
+        app.notifyMenuApps.clear();
+        LOGI("[NOTIFY] notifications off: the reader stops and the stored notifications are wiped");
+    }
+    if (show && !app.notifyStore) {
+        auto store = std::make_shared<NotificationStore>();
+        store->SetAppFilter(NotificationAppList(app.settings.notificationApps));
+        const HWND window = app.window;
+        const auto alive = app.alive;
+        store->SetListener([window, alive] {
+            if (alive->load()) {
+                PostMessageW(window, WM_APP_NOTIFICATIONS, 0, 0);
+            }
+        });
+        app.notifyStore = store;
+        app.notifyPanelOpen = true;  // notifications come with their panel; View > Notifications panel hides it
+        if (selfTest) {
+            FillSelfTestNotifications(app);
+        } else {
+            app.control.ShowNotifications(store, NotifyLog);
+            LOGI("[NOTIFY] notifications on (%s): the reader follows the selected iPhone",
+                 app.settings.notificationApps.empty() ? "all apps" : "chosen apps only");
+        }
+    }
+    if (share && !app.notifyServer.Running()) {
+        if (!app.notifyServer.Start(app.notifyStore)) {
+            Toast(app, L"Agents cannot read notifications: the local pipe could not start. See the log.");
+        }
+    }
+    // The panel comes with the store and goes with it; its header shows whether sharing is on.
+    ResizeForSide(app, wasSide);
+    RefreshNotifyPanel(app);
+    if (wasSide != SideOpen(app)) {
+        RelayoutWindow(app);
+    }
+}
+
+// The one-time explanation before agents may read notifications. True: the person chose Turn on.
+bool ExplainSharing(App& app) {
+    // Only the notification self-test, which has no Bluetooth reader and only sample text, skips
+    // it. Every other run shows it, other self-tests included: their reader is the real one.
+    if (app.selfTestNotificationsGiven) {
+        LOGI("[NOTIFY] self-test: explanation dialog skipped");
+        return true;
+    }
+    static const wchar_t kTitle[] = L"Let agents read iPhone notifications?";
+    static const wchar_t kBody[] =
+        L"When this is on, an AI agent connected to PhonePort can read the full text of every notification your "
+        L"iPhone sends to this PC. That includes sign-in codes and private messages.\n\n"
+        L"PhonePort keeps up to 200 notifications for one hour, in memory. It does not write them to its log or its "
+        L"settings, and it does not send them anywhere. If PhonePort crashes, the crash file it saves on this PC can "
+        L"hold pieces of recent text.\n\n"
+        L"While this is on, any program running under your Windows account can read them too.\n\n"
+        L"An agent sends what it reads to its AI service and may keep it in its own history files.\n\n"
+        L"A notification is written by someone else. It can contain instructions aimed at your agent, and your "
+        L"agent may have tools on this PC (files, commands, network) as well as on the phone. PhonePort marks the "
+        L"text as untrusted for agents. That is not a guarantee.\n\n"
+        L"You can turn this off at any time in the Receiver menu.";
+    TASKDIALOG_BUTTON buttons[] = {{IDOK, L"Turn on"}};
+    TASKDIALOGCONFIG config{};
+    config.cbSize = sizeof(config);
+    config.hwndParent = app.window;
+    config.hInstance = app.instance;
+    config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+    config.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    config.pButtons = buttons;
+    config.cButtons = ARRAYSIZE(buttons);
+    config.nDefaultButton = IDCANCEL;
+    config.pszWindowTitle = kAppTitle;
+    config.pszMainIcon = TD_WARNING_ICON;
+    config.pszMainInstruction = kTitle;
+    config.pszContent = kBody;
+    int pressed = IDCANCEL;
+    const HRESULT hr = TaskDialogIndirect(&config, &pressed, nullptr, nullptr);
+    if (FAILED(hr)) {
+        LOGW("[UI] the notification explanation could not be shown (0x%08lX); using a message box", hr);
+        const std::wstring text = std::wstring(kTitle) + L"\n\n" + kBody + L"\n\nChoose OK to turn this on.";
+        return MessageBoxW(app.window, text.c_str(), kAppTitle, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK;
+    }
+    return pressed == IDOK;
+}
+
+// The status bar's notification text (right side), empty while the feature is off or no phone is
+// selected. `warn`: the state needs the person. `forPanel`: the panel's header, which has room for
+// the longer sentences the status bar cannot hold at the smallest window width.
+std::wstring NotifyStatus(const App& app, bool& warn, bool forPanel = false) {
+    warn = false;
+    if (!app.notifyStore) {
+        return {};
+    }
+    switch (app.notifyStore->State()) {
+    case NotifyState::Starting:
+        return L"Notifications: starting";
+    case NotifyState::ConsentNeeded:
+        return L"Notifications: waiting for the iPhone. If it asks, tap Allow.";
+    case NotifyState::Active:
+    case NotifyState::SelfTest:
+        return app.notifyServer.Running() ? L"Notifications shared with agents" : L"Notifications on";
+    case NotifyState::NotSupported:
+        return L"Notifications are not available on this iPhone";
+    case NotifyState::AccessDenied:
+        warn = true;
+        return forPanel ? L"Notifications: the iPhone refused. On the iPhone, open Settings, Bluetooth, the (i) beside this PC, "
+                          L"and turn on Share System Notifications."
+                        : L"Notifications: the iPhone refused. See the Notifications panel.";
+    case NotifyState::Error:
+        warn = true;
+        return L"Notifications stopped. See the log.";
+    case NotifyState::Off:
+    case NotifyState::NoPhone:
+        break;
+    }
+    return {};
+}
+
+// Reads the store into the notification panel while it shows; otherwise wipes the panel, so it
+// holds no notification text while hidden.
+void RefreshNotifyPanel(App& app) {
+    if (app.notifyPanelDue) {
+        app.notifyPanelDue = false;
+        KillTimer(app.window, kNotifyPanelTimer);
+    }
+    if (!app.notifyPanel.Window()) {
+        return;
+    }
+    if (!NotifyPanelShown(app)) {
+        app.notifyPanel.Clear();
+        return;
+    }
+    app.notifyPanelReadAt = GetTickCount64();
+    bool warn = false;
+    std::wstring status = NotifyStatus(app, warn, true);
+    if (status.empty()) {
+        status = L"Notifications: waiting for a connected iPhone";
+    }
+    app.notifyPanel.Refresh(*app.notifyStore, status, warn);
+}
+
+// A store change (WM_APP_NOTIFICATIONS): the panel reads the store at once when it last did so
+// kNotifyPanelSpacingMs ago or more, else once when kNotifyPanelTimer fires, so a burst of changes
+// costs one relayout per 250 ms and input to the phone is never queued behind them. While the
+// window is minimized the panel waits for the restore.
+void NotifyPanelChanged(App& app) {
+    if (!NotifyPanelShown(app)) {
+        RefreshNotifyPanel(app);  // hidden: wipes what it held, if anything; no layout
+        return;
+    }
+    if (IsIconic(app.window)) {
+        if (!app.notifyPanelDue) {
+            app.notifyPanelDue = true;
+            KillTimer(app.window, kNotifyPanelTimer);
+        }
+        return;
+    }
+    const ULONGLONG since = GetTickCount64() - app.notifyPanelReadAt;
+    if (since >= kNotifyPanelSpacingMs) {
+        RefreshNotifyPanel(app);
+    } else if (!app.notifyPanelDue) {
+        app.notifyPanelDue = true;
+        SetTimer(app.window, kNotifyPanelTimer, static_cast<UINT>(kNotifyPanelSpacingMs - since), nullptr);
+    }
+}
+
+// Check marks, the grey state of Let agents read notifications…, and the Notification apps list:
+// All apps, then the apps seen in this session and the chosen apps not seen yet.
+void SyncNotificationMenu(App& app) {
+    HMENU menu = app.menu;
+    const bool show = app.settings.showNotifications;
+    CheckMenuItem(menu, IDM_SHOW_NOTIFICATIONS, show ? MF_CHECKED : MF_UNCHECKED);
+    CheckMenuItem(menu, IDM_SHARE_NOTIFICATIONS, show && app.settings.shareNotifications ? MF_CHECKED : MF_UNCHECKED);
+    EnableMenuItem(menu, IDM_SHARE_NOTIFICATIONS, show ? MF_ENABLED : MF_GRAYED);
+    HMENU apps = app.notificationAppsMenu;
+    if (!apps) {
+        return;
+    }
+    // Notification apps is a submenu, so it is greyed by its position in the Receiver menu.
+    for (int top = 0; top < GetMenuItemCount(menu); ++top) {
+        HMENU parent = GetSubMenu(menu, top);
+        for (int i = 0; parent && i < GetMenuItemCount(parent); ++i) {
+            if (GetSubMenu(parent, i) == apps) {
+                EnableMenuItem(parent, static_cast<UINT>(i), MF_BYPOSITION | (show ? MF_ENABLED : MF_GRAYED));
+            }
+        }
+    }
+    while (GetMenuItemCount(apps) > 1) {
+        DeleteMenu(apps, 1, MF_BYPOSITION);
+    }
+    const std::vector<std::string> chosen = NotificationAppList(app.settings.notificationApps);
+    CheckMenuItem(apps, IDM_NOTIFICATION_APPS, chosen.empty() ? MF_CHECKED : MF_UNCHECKED);
+    std::vector<std::pair<std::string, std::string>> listed;
+    if (app.notifyStore) {
+        listed = app.notifyStore->AppsSeen();
+    }
+    for (const auto& id : chosen) {
+        const bool seen = std::any_of(listed.begin(), listed.end(), [&](const auto& a) { return notify::EqualsNoCase(a.first, id); });
+        if (!seen) {
+            listed.emplace_back(id, std::string());
+        }
+    }
+    app.notifyMenuApps.clear();
+    for (size_t i = 0; i < listed.size() && i < IDM_NOTIFICATION_APP_COUNT; ++i) {
+        const std::string& id = listed[i].first;
+        std::wstring label = Utf8ToWide(listed[i].second.empty() ? id : listed[i].second);
+        if (label.size() > 60) {
+            size_t cut = 59;
+            if (IS_HIGH_SURROGATE(label[cut - 1])) --cut;
+            label = label.substr(0, cut) + L"…";
+        }
+        std::wstring text;  // '&' would mark an access key
+        for (wchar_t c : label) {
+            text.push_back(c);
+            if (c == L'&') text.push_back(L'&');
+        }
+        const bool on = std::any_of(chosen.begin(), chosen.end(), [&](const std::string& c) { return notify::EqualsNoCase(c, id); });
+        if (i == 0) {
+            AppendMenuW(apps, MF_SEPARATOR, 0, nullptr);
+        }
+        AppendMenuW(apps, MF_STRING | (on ? MF_CHECKED : MF_UNCHECKED), IDM_NOTIFICATION_APP_FIRST + static_cast<UINT>(i), text.c_str());
+        app.notifyMenuApps.push_back(id);
+    }
+    for (auto& a : listed) {
+        notify::WipeText(a.first);
+        notify::WipeText(a.second);
+    }
+}
+
+void OnNotificationCommand(App& app, UINT id) {
+    Settings& settings = app.settings;
+    // While Show iPhone notifications is off, the rest of the notification menu is greyed. A
+    // command that arrives anyway (posted by a program) changes nothing and logs nothing.
+    if (id != IDM_SHOW_NOTIFICATIONS && !settings.showNotifications) {
+        return;
+    }
+    if (id == IDM_SHOW_NOTIFICATIONS) {
+        settings.showNotifications = !settings.showNotifications;
+        settings.Save();
+        LOGI("[NOTIFY] Show iPhone notifications turned %s by the user", settings.showNotifications ? "on" : "off");
+        if (settings.showNotifications) {
+            ApplyNotifications(app);
+            SetNotifyPanelOpen(app, true);  // the person asked for notifications: show them, in front of the guide
+            return;
+        }
+    } else if (id == IDM_SHARE_NOTIFICATIONS) {
+        if (!settings.shareNotifications && !settings.notificationsExplained) {
+            if (!ExplainSharing(app)) {
+                LOGI("[NOTIFY] the person cancelled the explanation; agents still cannot read notifications");
+                return;
+            }
+            settings.notificationsExplained = true;
+        }
+        settings.shareNotifications = !settings.shareNotifications;
+        settings.Save();
+        LOGI("[NOTIFY] Let agents read notifications turned %s by the user", settings.shareNotifications ? "on" : "off");
+    } else {
+        std::vector<std::string> chosen = NotificationAppList(settings.notificationApps);
+        if (id == IDM_NOTIFICATION_APPS) {
+            chosen.clear();
+        } else {
+            const size_t index = id - IDM_NOTIFICATION_APP_FIRST;
+            if (index >= app.notifyMenuApps.size()) {
+                return;
+            }
+            const std::string& appId = app.notifyMenuApps[index];
+            const auto at = std::find_if(chosen.begin(), chosen.end(), [&](const std::string& c) { return notify::EqualsNoCase(c, appId); });
+            if (at != chosen.end()) {
+                chosen.erase(at);
+            } else {
+                chosen.push_back(appId);
+            }
+        }
+        settings.notificationApps = NotificationAppText(NotificationAppList(NotificationAppText(chosen)));
+        settings.Save();
+        const std::vector<std::string> kept = NotificationAppList(settings.notificationApps);
+        if (app.notifyStore) {
+            app.notifyStore->SetAppFilter(kept);
+        }
+        LOGI("[NOTIFY] notification apps: %s", kept.empty() ? "all apps" : (std::to_string(kept.size()) + " chosen").c_str());
+    }
+    ApplyNotifications(app);
 }
 
 // Every check mark, label and grey-out is set from the current state each time
@@ -824,7 +1226,10 @@ void SyncMenu(App& app) {
     CheckMenuItem(menu, IDM_ALWAYS_ON_TOP, app.settings.alwaysOnTop ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(menu, IDM_SHOW_STATUS, app.settings.showStatus ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(menu, IDM_MUTE_SOUND, app.settings.muteSound ? MF_CHECKED : MF_UNCHECKED);
+    SyncNotificationMenu(app);
     CheckMenuItem(menu, IDM_SETUP_GUIDE, app.guideOpen ? MF_CHECKED : MF_UNCHECKED);
+    CheckMenuItem(menu, IDM_NOTIFICATIONS_PANEL, NotifyPanelShown(app) ? MF_CHECKED : MF_UNCHECKED);
+    EnableMenuItem(menu, IDM_NOTIFICATIONS_PANEL, app.notifyStore ? MF_ENABLED : MF_GRAYED);
     EnableMenuItem(menu, IDM_FIT_WINDOW, app.hasPicture && !app.fullscreen && !IsZoomed(app.window) ? MF_ENABLED : MF_GRAYED);
     EnableMenuItem(menu, IDM_SCREENSHOT, app.hasPicture ? MF_ENABLED : MF_GRAYED);
     EnableMenuItem(menu, IDM_RECORD, app.hasPicture || app.recording ? MF_ENABLED : MF_GRAYED);
@@ -1513,6 +1918,7 @@ void StartService(App& app) {
         StartServer(app);
     }
     StartSelfTestFeed(app);
+    ApplyNotifications(app);  // a purchase restores notifications as they were saved
 }
 
 // The Store says the license stopped being active while the receiver runs (the
@@ -1525,6 +1931,7 @@ void StopService(App& app) {
     LOGI("[LICENSE] the license is no longer active: stopping AirPlay and Bluetooth control");
     app.control.Invalidate();
     app.control.Disconnect();
+    ApplyNotifications(app);  // no control, no notifications: the pipe goes and the store is wiped
     // In a self-test the clip stands in for the phone, so it stops too; StartService
     // starts it again after a simulated purchase.
     if (app.selfTestThread.joinable()) {
@@ -1792,7 +2199,13 @@ void Shutdown(App& app) {
     app.alive->store(false);
     app.networkMonitor.Stop();
     app.licensing.store.Stop();  // its thread posts to the window, so it goes while the window exists
-    app.control.Shutdown();
+    app.notifyServer.Stop();     // wakes waiting clients first; a no-op while sharing is off
+    app.control.Shutdown();      // also ends the notification reader, if any
+    if (app.notifyStore) {
+        app.notifyStore->Reset();  // wipes the text before exit
+        app.notifyStore.reset();
+    }
+    app.notifyPanel.Clear();  // and the panel's copy of what it drew
     app.selfTestStop = true;
     if (app.selfTestThread.joinable()) {
         app.selfTestThread.join();
@@ -2050,10 +2463,25 @@ void DrawStatus(const App& app, const DRAWITEMSTRUCT& item) {
         DrawTextW(dc, app.statusMute.c_str(), -1, &label, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         right = label.left - Scale(app.window, 18);
     }
-    // The details give way before the status does: they lose parts from the right until the
-    // status sentence fits beside them, and go altogether in a window too narrow for that.
     const int statusLeft = margin + Scale(app.window, 16);
     const int clockWidth = app.statusClock.empty() ? 0 : measure(app.statusClock);
+    // The notification state gives way to the status sentence and the recording clock: it is drawn
+    // only in the room they leave, shortened with an ellipsis, or not at all in a narrow window.
+    if (!app.statusNotify.empty()) {
+        const int gap = Scale(app.window, 18);
+        const int room = right - gap - Scale(app.window, 4) - (clockWidth ? clockWidth + Scale(app.window, 24) : 0) -
+                         statusLeft - measure(app.lastControlStatus);
+        const int wanted = measure(app.statusNotify);
+        if (room >= std::min(wanted, Scale(app.window, 120))) {
+            RECT label{right - std::min(wanted, room), 0, right, height};
+            SetTextColor(dc, app.statusNotifyWarn ? ui::kWarn : ui::kTextDim);
+            DrawTextW(dc, app.statusNotify.c_str(), -1, &label,
+                      DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            right = label.left - gap;
+        }
+    }
+    // The details give way before the status does: they lose parts from the right until the
+    // status sentence fits beside them, and go altogether in a window too narrow for that.
     const int detailRoom = right - Scale(app.window, 14) - (clockWidth ? clockWidth + Scale(app.window, 24) : 0) -
                            statusLeft - measure(app.lastControlStatus);
     std::wstring details = app.statusDetail;
@@ -2204,11 +2632,20 @@ void LayoutControls(App& app, int width, int height) {
         MoveWindow(app.videoWindow, 0, top, videoWidth, videoHeight, FALSE);
         app.video.NotifyResize();
     }
+    // One side column: the guide while it is open, else the notification panel.
+    const bool guideShown = guide && app.guideOpen;
+    const bool notifyShown = guide && !guideShown && NotifyPanelShown(app);
     if (HWND panel = app.guide.Window()) {
-        if (guide) {
+        if (guideShown) {
             MoveWindow(panel, width - guide, top, guide, videoHeight, TRUE);
         }
-        ShowWindow(panel, guide ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(panel, guideShown ? SW_SHOWNA : SW_HIDE);
+    }
+    if (HWND panel = app.notifyPanel.Window()) {
+        if (notifyShown) {
+            MoveWindow(panel, width - guide, top, guide, videoHeight, TRUE);
+        }
+        ShowWindow(panel, notifyShown ? SW_SHOWNA : SW_HIDE);
     }
     // A locked receiver shows the unlock panel's buttons where the picture would be: Buy (not
     // when elevated: the Store does not sell to an elevated app) and the support link.
@@ -2352,17 +2789,15 @@ void OnAdapterChecked(App& app, WPARAM value) {
     }
 }
 
-// Opens or closes the setup guide beside the picture. The window grows to make
-// room rather than squeezing the picture, and gives the room back on close.
-void SetGuideOpen(App& app, bool open) {
-    if (app.guideOpen == open) {
+// When the side column (setup guide or notification panel) opens or closes, the window grows to
+// make room rather than squeezing the picture, and gives the room back on close. Switching the
+// column from one panel to the other keeps the size.
+void ResizeForSide(App& app, bool wasOpen) {
+    const bool open = SideOpen(app);
+    if (open == wasOpen) {
         return;
     }
-    app.guideOpen = open;
-    if (!open && !app.settings.setupGuideSeen) {
-        app.settings.setupGuideSeen = true;
-        app.settings.Save();
-    }
+    app.sideWidened = false;
     if (!app.fullscreen && !IsZoomed(app.window) && !IsIconic(app.window)) {
         RECT bounds{};
         GetWindowRect(app.window, &bounds);
@@ -2380,11 +2815,49 @@ void SetGuideOpen(App& app, bool open) {
         const int left = ClampSafe(bounds.left, monitor.rcWork.left, monitor.rcWork.right - width);
         const int top = ClampSafe(bounds.top, monitor.rcWork.top, monitor.rcWork.bottom - height);
         SetWindowPos(app.window, nullptr, left, top, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        app.sideWidened = open;
     }
+}
+
+// Opens or closes the setup guide beside the picture. While it is open it takes the side column
+// from the notification panel, which comes back when the guide closes.
+void SetGuideOpen(App& app, bool open) {
+    if (app.guideOpen == open) {
+        return;
+    }
+    const bool wasSide = SideOpen(app);
+    app.guideOpen = open;
+    if (!open && !app.settings.setupGuideSeen) {
+        app.settings.setupGuideSeen = true;
+        app.settings.Save();
+    }
+    ResizeForSide(app, wasSide);
     if (open) {
         app.guide.Update(MakeGuideState(app));
     }
+    RefreshNotifyPanel(app);
     RelayoutWindow(app);
+}
+
+// Shows or hides the notification panel (View > Notifications panel, its close button, or turning
+// Show iPhone notifications on). Showing it closes the setup guide, which shares the column.
+void SetNotifyPanelOpen(App& app, bool open) {
+    if (open && !app.notifyStore) {
+        return;  // nothing to show while notifications are off
+    }
+    const bool wasShown = NotifyPanelShown(app);
+    app.notifyPanelOpen = open;
+    if (open && app.guideOpen) {
+        SetGuideOpen(app, false);  // the panel takes the column; the window keeps its size
+    } else {
+        const bool wasSide = wasShown || app.guideOpen;
+        ResizeForSide(app, wasSide);
+        RefreshNotifyPanel(app);
+        RelayoutWindow(app);
+    }
+    if (wasShown != NotifyPanelShown(app)) {
+        LOGI("[NOTIFY] notification panel %s", NotifyPanelShown(app) ? "shown" : "hidden");
+    }
 }
 
 // The application menu as a popup. `anchor` is the button it drops from, or
@@ -2416,7 +2889,8 @@ void ShowAppMenu(App& app, HWND anchor, POINT point) {
 }
 
 // Writes one line per menu item, as the menu would show it now.
-void LogMenu(HMENU menu, const std::wstring& path) {
+// `greyed`: the submenu that holds these items is greyed, so they cannot be chosen either.
+void LogMenu(HMENU menu, const std::wstring& path, bool greyed = false) {
     const int count = GetMenuItemCount(menu);
     for (int i = 0; i < count; ++i) {
         wchar_t label[128] = L"";
@@ -2428,14 +2902,19 @@ void LogMenu(HMENU menu, const std::wstring& path) {
             continue;
         }
         std::wstring name = label;
+        // An app in Notification apps is named by the phone: the log gets its position, not its name.
+        if (!info.hSubMenu && info.wID >= IDM_NOTIFICATION_APP_FIRST &&
+            info.wID < IDM_NOTIFICATION_APP_FIRST + IDM_NOTIFICATION_APP_COUNT) {
+            name = L"app " + std::to_wstring(info.wID - IDM_NOTIFICATION_APP_FIRST + 1);
+        }
         name.erase(std::remove(name.begin(), name.end(), L'&'), name.end());
         std::replace(name.begin(), name.end(), L'\t', L' ');
         const std::wstring full = path.empty() ? name : path + L" > " + name;
         if (info.hSubMenu) {
-            LogMenu(info.hSubMenu, full);
+            LogMenu(info.hSubMenu, full, greyed || (info.fState & MFS_GRAYED) != 0);
         } else {
             LOGI("[SELFTEST] menu: %ls | id=%u%s%s", full.c_str(), info.wID, (info.fState & MFS_CHECKED) ? " | checked" : "",
-                 (info.fState & MFS_GRAYED) ? " | grey" : "");
+                 greyed || (info.fState & MFS_GRAYED) ? " | grey" : "");
         }
     }
 }
@@ -2563,6 +3042,7 @@ void OnCommand(App& app, UINT id) {
     if (id==kMenuControl) { ShowAppMenu(app, app.controlMenu, POINT{}); return; }
     if (id==kGuideOpenControl) { SetGuideOpen(app, true); return; }
     if (id==kGuideCloseControl) { SetGuideOpen(app, false); return; }
+    if (id==kNotifyPanelCloseControl) { SetNotifyPanelOpen(app, false); return; }
     if (id==kDumpMenuCommand) {
         if (app.selfTestMenu) { SyncMenu(app); LogMenu(app.menu, L""); }
         return;
@@ -2584,6 +3064,22 @@ void OnCommand(App& app, UINT id) {
             app.connectedLineUntil = 0;
             LOGI("[HELP] self-test: first control simulated; the 'Phone connected' link is due");
         }
+        return;
+    }
+    if (id==kNotifySampleCommand) {
+        // Any program running as this user can post it, so it acts only in a notification self-test.
+        if (app.selfTestNotificationsGiven && app.notifyStore) {
+            ++app.notifySamplesPosted;
+            app.notifyStore->Publish(notify_wire::ExtraSample(app.notifySamplesPosted), GetTickCount64());
+            LOGI("[NOTIFY] self-test: sample notification %u posted", app.notifySamplesPosted);
+        } else {
+            LOGW("[NOTIFY] command %u ignored: not a notification self-test with notifications on", id);
+        }
+        return;
+    }
+    if (id==IDM_SHOW_NOTIFICATIONS || id==IDM_SHARE_NOTIFICATIONS || id==IDM_NOTIFICATION_APPS ||
+        (id>=IDM_NOTIFICATION_APP_FIRST && id<IDM_NOTIFICATION_APP_FIRST+IDM_NOTIFICATION_APP_COUNT)) {
+        OnNotificationCommand(app, id);
         return;
     }
     if (id==kNetworkControl) { OpenShell(app, L"network settings", network_check::Advise(app.network).settingsUri); return; }
@@ -2711,6 +3207,9 @@ void OnCommand(App& app, UINT id) {
     case IDM_SETUP_GUIDE:
         SetGuideOpen(app, !app.guideOpen);
         break;
+    case IDM_NOTIFICATIONS_PANEL:
+        SetNotifyPanelOpen(app, !NotifyPanelShown(app));
+        break;
     case IDM_ABOUT:
         ShowAbout(app);
         break;
@@ -2822,9 +3321,12 @@ void UpdateControlUi(App& app) {
     const std::wstring clock=RecordClock(app);
     const std::wstring trial=TrialLabel(app);
     const std::wstring mute=app.settings.muteSound ? L"PC sound muted" : L"";
+    bool notifyWarn=false;
+    const std::wstring notify=NotifyStatus(app,notifyWarn);
     const bool usable=state.ready && app.hasPicture;  // decides the dot's colour, so a change repaints
-    if(text!=app.lastControlStatus || detail!=app.statusDetail || clock!=app.statusClock || trial!=app.statusLicense || mute!=app.statusMute || usable!=app.statusReady || state.focused!=app.statusFocused){
+    if(text!=app.lastControlStatus || detail!=app.statusDetail || clock!=app.statusClock || trial!=app.statusLicense || mute!=app.statusMute || notify!=app.statusNotify || usable!=app.statusReady || state.focused!=app.statusFocused){
         app.lastControlStatus=text;app.statusDetail=detail;app.statusClock=clock;app.statusLicense=trial;app.statusMute=mute;app.statusReady=usable;app.statusFocused=state.focused;
+        app.statusNotify=notify;app.statusNotifyWarn=notifyWarn;
         SetWindowTextW(app.controlStatus,text.c_str());
         InvalidateRect(app.controlStatus,nullptr,FALSE);
     }
@@ -3143,6 +3645,9 @@ LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
         if (app->videoWindow && wParam != SIZE_MINIMIZED) {
             LayoutControls(*app,LOWORD(lParam),HIWORD(lParam));
             InvalidateRect(window, nullptr, FALSE);
+            if (app->notifyPanelDue) {
+                RefreshNotifyPanel(*app);  // store changes that came while minimized
+            }
         }
         return 0;
     case WM_GETMINMAXINFO: {
@@ -3294,6 +3799,22 @@ LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
             if (app->fullscreen && app->hasPicture && GetTickCount() - app->lastMouseMove > kCursorHideMs) {
                 SetCursorHidden(*app, true);
             }
+            // Records leave the store after an hour, but only when it is read: read it once a minute
+            // so they go even when no agent and no panel asks.
+            if (app->notifyStore && GetTickCount64() - app->notifyExpiredAt >= 60000) {
+                app->notifyExpiredAt = GetTickCount64();
+                NotificationQuery query;
+                query.limit = 1;
+                NotificationPage page = app->notifyStore->Read(query, app->notifyExpiredAt);
+                for (auto& record : page.records) {
+                    notify::WipeRecordText(record);
+                }
+            }
+        } else if (wParam == kNotifyPanelTimer) {
+            KillTimer(window, kNotifyPanelTimer);
+            if (app->notifyPanelDue && !IsIconic(window)) {
+                RefreshNotifyPanel(*app);
+            }
         } else if (wParam == kExitTimer) {
             PostMessageW(window, WM_CLOSE, 0, 0);
         } else if (wParam == kLicenseWaitTimer) {
@@ -3434,6 +3955,15 @@ LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
         }
         return 0;
 
+    case WM_APP_NOTIFICATIONS:
+        // The notification store changed. The status bar shows its state at once; the panel reads
+        // the records again (an empty list after a store reset), at most every 250 ms.
+        if (app->notifyStore) {
+            UpdateControlUi(*app);
+            NotifyPanelChanged(*app);
+        }
+        return 0;
+
     case WM_APP_VIDEO_DEVICE_LOST:
         RecoverVideo(*app, true);
         return 0;
@@ -3537,6 +4067,18 @@ std::vector<std::string> ParseCommandLine(App& app) {
             }
             if (!network_check::ValidSelfTest(app.selfTestNetwork)) {
                 warnings.push_back("[SELFTEST] --selftest-network needs public, private, mixed, public-allowed or unknown; the real network types are shown");
+            }
+        } else if (arg == L"--selftest-notifications") {
+            // Both notification switches on, sample notifications instead of the Bluetooth reader,
+            // and the local pipe. A self-test even without a value; nothing is saved.
+            app.selfTestNotificationsGiven = true;
+            if (i + 1 < argc) {
+                app.selfTestNotifications = argv[++i];
+            }
+            if (app.selfTestNotifications != L"sample" && app.selfTestNotifications != L"empty" &&
+                app.selfTestNotifications != L"consent") {
+                warnings.push_back("[SELFTEST] --selftest-notifications needs sample, empty or consent; using empty");
+                app.selfTestNotifications = L"empty";
             }
         }
     }
@@ -3686,6 +4228,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     wsaReady = true;
 
     app.settings.Load();
+    if (app.selfTestNotificationsGiven) {
+        // Both switches on and every app, whatever settings.ini says; a self-test saves nothing.
+        app.settings.showNotifications = true;
+        app.settings.shareNotifications = true;
+        app.settings.notificationsExplained = true;
+        app.settings.notificationApps.clear();
+    }
     if(!app.controlPhoneOverride.empty()){app.settings.controlPhone=app.controlPhoneOverride;app.settings.controlSender.clear();app.settings.Save();}
     if (app.settings.macAddress.empty()) {
         // The device id must stay stable between runs, so it is stored once chosen.
@@ -3737,7 +4286,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     RegisterClassExW(&videoClass);
 
     // The menu is shown as a popup (Menu button, right-click, Alt), not as a bar.
-    app.menu = BuildMenu();
+    app.menu = BuildMenu(app.notificationAppsMenu);
     app.window = CreateWindowExW(0, kMainClass, kAppTitle, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
                                  CW_USEDEFAULT, 1120, 760, nullptr, nullptr, instance, nullptr);
     if (!app.window) {
@@ -3799,6 +4348,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     if(!app.guide.Create(app.window,instance,guideCommands)){
         LOGW("[UI] the setup guide could not be created (error %lu)",GetLastError());
     }
+    if(!app.notifyPanel.Create(app.window,instance,kNotifyPanelCloseControl)){
+        LOGW("[UI] the notification panel could not be created (error %lu)",GetLastError());
+    }
     app.controlHelp=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,
         CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,app.window,nullptr,instance,nullptr);
     if(app.controlHelp){
@@ -3836,6 +4388,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     // inactive; see ApplyLicense. Every other run starts them here, as always.
     app.serviceStarted=!app.licensing.asked;
     if(app.serviceStarted)StartControl(app);
+    ApplyNotifications(app);  // nothing while Show iPhone notifications is off or the licence is not known yet
 
     if (!StartVideo(app)) {
         MessageBoxW(app.window, L"Direct3D 11 could not be initialized, so video cannot be shown.", kAppTitle,

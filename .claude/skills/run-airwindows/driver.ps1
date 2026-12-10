@@ -96,11 +96,23 @@ $Commands = [ordered]@{
     support = 40054
     # Help > Rate PhonePort; a self-test logs '[RATING] self-test: no Store call' and opens nothing.
     rate = 40055
+    # Receiver > Show iPhone notifications and Let agents read notifications (toggles). Refused
+    # unless the launch had --selftest-notifications, the only run with sample notifications, no
+    # Bluetooth reader and no explanation dialog; see $NotificationIds below.
+    'show-notifications' = 40005; 'share-notifications' = 40006
+    # With --selftest-notifications only: post one more sample notification.
+    notify = 41204
+    # View > Notifications panel (toggle; greyed while Show iPhone notifications is off).
+    'notifications-panel' = 40045
 }
 # Refused: Bluetooth (above), modal dialogs/menus (About 40051, Menu 41009), and anything
 # that restarts the AirPlay service (rename, restart, decoder, fps, quality, H.265): that
 # path can start the real network listener from a self-test receiver.
 $Refused = @(40001, 40002, 40010, 40011, 40020, 40021, 40022, 40031, 40051, 41009) + (41001..41005) + (41100..41131) + (40100..40199)
+# The notification switches and Notification apps (40005-40007, 40200-40263): only in a launch with
+# --selftest-notifications. In any other run they would start the real Bluetooth reader on the
+# user's iPhone or open the real explanation dialog on the desktop.
+$NotificationIds = @(40005, 40006, 40007) + (40200..40263)
 
 if (-not ('AwDriver.Native' -as [type])) {
     Add-Type -Namespace AwDriver -Name Native -MemberDefinition @'
@@ -286,7 +298,7 @@ switch ($Command) {
             }
             $procStart = try { $p.StartTime.ToString('o') } catch { $launchedAt.ToString('o') }
             $state = [ordered]@{ pid = $p.Id; processName = $p.ProcessName; procStart = $procStart; logOffset = $offset; capture = $capture; settingsBackup = $backup; started = $launchedAt.ToString('o'); exe = $Exe
-                log = $Log; settings = $Settings; packaged = [bool]$Packaged }
+                log = $Log; settings = $Settings; packaged = [bool]$Packaged; notifications = [bool]($ReceiverArgs -contains '--selftest-notifications') }
             $state | ConvertTo-Json | Set-Content $StateFile
             # Ready = window exists and the pipe serves a fresh selftest frame (or, with
             # no frame expected, the window exists).
@@ -366,6 +378,9 @@ switch ($Command) {
         $state = Get-State; $h = Get-LiveWindow $state
         $id = if ($Commands.Contains($Rest[0])) { $Commands[$Rest[0]] } elseif ($Rest[0] -match '^\d+$') { [int]$Rest[0] } else { throw "unknown command '$($Rest[0])'; known: $($Commands.Keys -join ', ')" }
         if ($Refused -contains $id) { throw "id $id drives Bluetooth or restarts the AirPlay service; refused" }
+        if ($NotificationIds -contains $id -and -not $state.notifications) {
+            throw "id $id changes the iPhone notification switches; refused without --selftest-notifications (another run would start the real reader or show the real dialog)"
+        }
         # WM_COMMAND = 0x0111. Posted, so it returns before the command runs.
         if (-not [AwDriver.Native]::PostMessageW($h, 0x0111, [IntPtr]$id, [IntPtr]::Zero)) { throw 'PostMessage failed' }
         "posted WM_COMMAND $id"

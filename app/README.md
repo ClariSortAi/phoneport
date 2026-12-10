@@ -44,6 +44,7 @@ The window has one row of buttons above the picture and a status bar below it. F
 | Hardware/software decoding | Video > Decoder |
 | Fit window to picture | View > Fit window to video; leaves room for the buttons and status bar |
 | Video statistics | View > Stream details in status bar |
+| iPhone notifications | Receiver > Show iPhone notifications, Let agents read notifications and Notification apps (both greyed out while Show is off); View > Notifications panel. See [iPhone notifications](NOTIFICATIONS.md) |
 
 Rename, Resolution, Frame rate, Decoder and the H.265 setting restart the AirPlay service, which ends a session in progress. The idle screen then says so; start Screen Mirroring again.
 
@@ -69,6 +70,7 @@ The Microsoft Store install keeps its settings (`settings.ini`) and log (`debug.
 | `--selftest-license <trial:N\|expired\|overdue\|licensed>` | Simulate the Microsoft Store license answer (no Store call, nothing saved). `overdue` is a trial the Store still calls active after its end date; it locks. With `trial:N`, command 41201 ends the trial while the window is open. `store` asks the real Store, read-only, in a packaged run |
 | `--selftest-bluetooth none\|no-peripheral\|ready\|probe` | Simulate the launch check of the Bluetooth adapter; `probe` runs the real check. Without it, self-tests skip the check |
 | `--selftest-network public\|private\|mixed\|public-allowed\|unknown` | Simulate the Windows network types and the firewall's answer: all Public and blocked, all Private, one Private and the rest Public, Public with an allow rule, or Public with the firewall unreadable |
+| `--selftest-notifications sample\|empty\|consent` | Turn both notification switches on for this run with sample notifications and no Bluetooth reader; read them with `iosctl --notifications`. Nothing is saved, and the explanation dialog is skipped (no other run skips it) |
 | `--exit-after <seconds>` | Exit after a bounded run; a failure then saves its report without a dialog |
 
 H.265 is offered only when the GPU can decode it; otherwise the sender uses H.264. If the graphics device is reset or removed, by a driver update for example, the session ends and the receiver rebuilds its video path. Start Screen Mirroring again to continue. Video is drawn after decoding. Audio uses a roughly 60-80 ms buffer and can trail the picture. It plays on Windows' default playback device and moves when that changes, for example when headphones are plugged in. Sound from a mirroring iPhone was confirmed on 2026-11-13. H.265 decodes on the GPU and in software with a test clip, but no phone has sent H.265 to it yet. Recovery from an unexpected network drop remains untested. Video-link casting, an audio-only now-playing display and additional languages are not implemented.

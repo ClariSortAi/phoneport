@@ -91,7 +91,7 @@ foreach ($name in @('FOR-AGENTS.md', 'AGENTS.md', 'CLAUDE.md', 'requirements-age
 }
 $agentApp = Join-Path $layout 'app'
 New-Item -ItemType Directory -Path (Join-Path $agentApp 'scripts') -Force | Out-Null
-foreach ($name in @('README.md', 'NATIVE-CONTROL.md', 'CLAUDE-CONTROL.md', 'FRAME-INTERFACE.md', 'THIRD-PARTY.md', 'LICENSE')) {
+foreach ($name in @('README.md', 'NATIVE-CONTROL.md', 'CLAUDE-CONTROL.md', 'FRAME-INTERFACE.md', 'NOTIFICATIONS.md', 'THIRD-PARTY.md', 'LICENSE')) {
     Copy-Item -LiteralPath (Join-Path $root $name) -Destination $agentApp
 }
 foreach ($name in @('observe-phone.py', 'airwindows_frames.py')) {

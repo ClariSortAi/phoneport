@@ -19,10 +19,10 @@ std::wstring IniPath() {
     return AppDataDir() + L"\\settings.ini";
 }
 
-std::wstring ReadString(const std::wstring& path, const wchar_t* key, const std::wstring& fallback) {
-    wchar_t buffer[512];
-    GetPrivateProfileStringW(kSection, key, fallback.c_str(), buffer, ARRAYSIZE(buffer), path.c_str());
-    return buffer;
+std::wstring ReadString(const std::wstring& path, const wchar_t* key, const std::wstring& fallback, DWORD capacity = 512) {
+    std::vector<wchar_t> buffer(capacity, L'\0');
+    GetPrivateProfileStringW(kSection, key, fallback.c_str(), buffer.data(), capacity, path.c_str());
+    return buffer.data();
 }
 
 int ReadInt(const std::wstring& path, const wchar_t* key, int fallback) {
@@ -218,6 +218,42 @@ void Settings::Load() {
     connectedLinkShown = ReadInt(path, L"ConnectedLinkShown", 0) != 0;
     rateControlSessions = std::clamp(ReadInt(path, L"RateControlSessions", 0), 0, 1000);
     rateNudgeShown = ReadInt(path, L"RateNudgeShown", 0) != 0;
+    showNotifications = ReadInt(path, L"ShowNotifications", 0) != 0;
+    shareNotifications = ReadInt(path, L"ShareNotifications", 0) != 0;
+    notificationApps = NotificationAppText(NotificationAppList(WideToUtf8(ReadString(path, L"NotificationApps", L"", 16384))));
+    notificationsExplained = ReadInt(path, L"NotificationsExplained", 0) != 0;
+    // Sharing is on only after the person accepted the explanation in this receiver; a copied or
+    // hand-edited settings.ini with ShareNotifications=1 alone starts with sharing off.
+    if (shareNotifications && !notificationsExplained) {
+        shareNotifications = false;
+    }
+}
+
+std::vector<std::string> NotificationAppList(const std::string& saved) {
+    std::vector<std::string> apps;
+    size_t start = 0;
+    while (start <= saved.size() && apps.size() < 64) {
+        const size_t end = std::min(saved.find(';', start), saved.size());
+        std::string id = saved.substr(start, end - start);
+        const size_t first = id.find_first_not_of(" \t");
+        const size_t last = id.find_last_not_of(" \t");
+        id = first == std::string::npos ? std::string() : id.substr(first, last - first + 1);
+        const bool valid = !id.empty() && id.size() <= 128 && std::all_of(id.begin(), id.end(), [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+        });
+        if (valid && std::find(apps.begin(), apps.end(), id) == apps.end()) apps.push_back(id);
+        start = end + 1;
+    }
+    return apps;
+}
+
+std::string NotificationAppText(const std::vector<std::string>& apps) {
+    std::string text;
+    for (const auto& id : apps) {
+        if (!text.empty()) text.push_back(';');
+        text += id;
+    }
+    return text;
 }
 
 void Settings::Save() const {
@@ -261,6 +297,10 @@ void Settings::Save() const {
     line(L"ConnectedLinkShown", connectedLinkShown ? L"1" : L"0");
     line(L"RateControlSessions", std::to_wstring(rateControlSessions));
     line(L"RateNudgeShown", rateNudgeShown ? L"1" : L"0");
+    line(L"ShowNotifications", showNotifications ? L"1" : L"0");
+    line(L"ShareNotifications", shareNotifications ? L"1" : L"0");
+    line(L"NotificationApps", Utf8ToWide(notificationApps));
+    line(L"NotificationsExplained", notificationsExplained ? L"1" : L"0");
 
     const std::wstring tempPath = path + L".tmp";
     HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);

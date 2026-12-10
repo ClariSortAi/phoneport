@@ -22,6 +22,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Discovery policy build failed.' }
     & .\DiscoveryPolicyCheck.exe
     if ($LASTEXITCODE -ne 0) { throw 'Discovery policy checks failed.' }
+    # /await and windowsapp.lib: the reader's wait is checked on C++/WinRT coroutines.
+    & cl.exe /nologo /std:c++17 /EHsc /W4 /await /DNOMINMAX /DWIN32_LEAN_AND_MEAN "$root\native-ble-prototype\test_ancs_protocol.cpp" windowsapp.lib /Fe:AncsProtocolCheck.exe
+    if ($LASTEXITCODE -ne 0) { throw 'ANCS protocol build failed.' }
+    & .\AncsProtocolCheck.exe
+    if ($LASTEXITCODE -ne 0) { throw 'ANCS protocol checks failed.' }
 } finally {
     Pop-Location
 }

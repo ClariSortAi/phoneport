@@ -20,13 +20,16 @@ set(AIRWINDOWS_SOURCES
   package_info.cpp
   bluetooth_check.cpp
   network_check.cpp
+  notification_server.cpp
+  notification_panel.cpp
   ../../native-ble-prototype/native_hid_backend.cpp
+  ../../native-ble-prototype/ancs_client.cpp
   app.rc
   app.manifest)
 
 # SDK19041 C++/WinRT async headers rely on legacy template lookup under VS2019.
 # Match the physically qualified bench compiler mode for this source only.
-set_source_files_properties(../../native-ble-prototype/native_hid_backend.cpp store_license.cpp package_info.cpp bluetooth_check.cpp PROPERTIES COMPILE_OPTIONS /permissive)
+set_source_files_properties(../../native-ble-prototype/native_hid_backend.cpp ../../native-ble-prototype/ancs_client.cpp store_license.cpp package_info.cpp bluetooth_check.cpp PROPERTIES COMPILE_OPTIONS /permissive)
 
 foreach(APP_TARGET AirWindows AirWindowsNative)
 add_executable(${APP_TARGET} WIN32 ${AIRWINDOWS_SOURCES})
@@ -87,3 +90,12 @@ target_include_directories(FrameServerCheck PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}
 target_compile_definitions(FrameServerCheck PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(FrameServerCheck PRIVATE ffmpeg advapi32)
 set_target_properties(FrameServerCheck PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# The local notification pipe on a real pipe in its own process, with a sample store.
+# No Bluetooth, no window. CI runs it.
+add_executable(NotificationServerCheck EXCLUDE_FROM_ALL ../tests/notification_server_check.cpp notification_server.cpp log.cpp)
+target_include_directories(NotificationServerCheck PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../../native-ble-prototype")
+target_compile_definitions(NotificationServerCheck PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+target_compile_options(NotificationServerCheck PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(NotificationServerCheck PRIVATE advapi32)
+set_target_properties(NotificationServerCheck PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

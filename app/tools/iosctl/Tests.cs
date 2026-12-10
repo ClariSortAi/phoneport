@@ -401,6 +401,7 @@ static class Tests {
         Reject(()=>Frames.Decode(new byte[2],2,2),"truncated PPM");
         PipeRoundTrip(false);PipeRoundTrip(true);PipeRoundTrip(false,true);PipeRoundTrip(false,false,true);PipeRoundTrip(false,true,false,true);
         McpChecks();PipeRoundTrip(false,true,false,false,true);
+        Notifications.SelfTest(Check);
         Program.Output(new{status="passed",checks=count,desktop_input=false,bluetooth=false});return 0;
     }
 }

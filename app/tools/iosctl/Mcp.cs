@@ -44,15 +44,112 @@ sealed class McpServer {
         "Ask the user before a step that sends a message, pays, deletes something or changes a setting. "+
         "After a tool error, call phoneport_status for the next setup step. Phone pictures can hold private information: keep them in this session.";
     }
+    // The same text, with the notification rules at the end when phoneport_notifications is listed.
+    internal static string Instructions(bool foreground,bool notifications) {
+        return Instructions(foreground)+(notifications?" "+Notifications.Instruction:"");
+    }
 
     readonly int fixedPid,maxSide;
-    readonly bool keepFocus,foreground;
-    // Tests replace this to point the server at a pipe they serve themselves.
+    readonly bool keepFocus,foreground,notifications;
+    readonly NotificationSession notificationSession=new NotificationSession();
+    // Tests replace these to point the server at a pipe they serve themselves.
     internal Func<int> Resolve;
+    // phoneport_notifications picks its receiver among those of this Windows session only.
+    internal Func<int> ResolveNotifications;
 
-    internal McpServer(int pid,bool keep,int side,bool front=false) {
+    internal McpServer(int pid,bool keep,int side,bool front=false,bool notes=false) {
         fixedPid=pid;keepFocus=keep;maxSide=side;foreground=front;
+        notifications=notes || Notifications.ListedByDefault;
         Resolve=()=>Doctor.Select(Receivers(),fixedPid);
+        ResolveNotifications=()=>Doctor.Select(Notifications.Receivers(),fixedPid);
+    }
+
+    // The request being handled, so that a cancellation from the client can end a long wait.
+    readonly object requestGate=new object();
+    string runningId;
+    CancellationTokenSource running;
+    readonly List<string> cancelledEarly=new List<string>();
+    static string IdKey(object id) { return id is string?"s:"+(string)id:"n:"+Convert.ToString(id,CultureInfo.InvariantCulture); }
+    CancellationToken Begin(object id) {
+        lock(requestGate) {
+            running=new CancellationTokenSource();runningId=IdKey(id);
+            if(cancelledEarly.Remove(runningId))running.Cancel();
+            return running.Token;
+        }
+    }
+    void End() {
+        CancellationTokenSource done;
+        lock(requestGate) { done=running;running=null;runningId=null; }
+        if(done!=null)done.Dispose();
+    }
+    internal void CancelRequest(object id) {
+        string key=IdKey(id);
+        lock(requestGate) {
+            if(running!=null && runningId==key) { running.Cancel();return; }
+            cancelledEarly.Add(key);
+            if(cancelledEarly.Count>32)cancelledEarly.RemoveAt(0);
+        }
+    }
+    // Called for every input line as it arrives, before the line is queued. Returns a problem
+    // to log, or null. Only notifications/cancelled is acted on here.
+    internal string Watch(string line) {
+        if(line.IndexOf("notifications/cancelled",StringComparison.Ordinal)<0)return null;
+        try {
+            var message=new JavaScriptSerializer().DeserializeObject(line) as Dictionary<string,object>;
+            object method,raw,requestId;
+            if(message==null || !message.TryGetValue("method",out method) || (method as string)!="notifications/cancelled")return null;
+            var p=message.TryGetValue("params",out raw)?raw as Dictionary<string,object>:null;
+            if(p==null || !p.TryGetValue("requestId",out requestId) || !ValidId(requestId))return "a cancellation without a valid requestId was ignored";
+            CancelRequest(requestId);
+            return null;
+        }
+        catch(Exception e) { return "a cancellation message could not be read ("+e.GetType().Name+")"; }
+    }
+
+    // Set while a phoneport_notifications call runs; cancelled when another request is queued,
+    // which ends that call's wait early. Guarded by requestGate.
+    CancellationTokenSource waitYield;
+    // Whether a request (not a notification) waits in the input queue. Set by Serve.
+    Func<bool> queuedRequest;
+    // A JSON-RPC request line: a valid id and a method. ping says whether Handle would answer
+    // it as a plain ping.
+    static bool Request(string line,out object id,out bool ping) {
+        id=null;ping=false;
+        Dictionary<string,object> message;
+        try { message=Json.DeserializeObject(line) as Dictionary<string,object>; }
+        catch(Exception e) { Log("an input line is not JSON; it is queued for its error reply ("+e.GetType().Name+")");return false; }
+        object method,raw;
+        if(message==null || !message.TryGetValue("id",out id) || !ValidId(id) || !message.TryGetValue("method",out method) || !(method is string))return false;
+        ping=(string)method=="ping" && (!message.TryGetValue("params",out raw) || raw==null || raw is Dictionary<string,object>);
+        return true;
+    }
+    // Called by the reader for every input line. While phoneport_notifications runs, a ping is
+    // answered here at once (the reply comes back and the line is not queued), and any other
+    // request ends that call's wait early. Otherwise the line is only queued.
+    internal string Arrive(string line,Action<string> enqueue) {
+        lock(requestGate) {
+            object id;bool ping;
+            if(waitYield!=null && Request(line,out id,out ping)) {
+                if(ping)return Json.Serialize(new Dictionary<string,object>{{"jsonrpc","2.0"},{"id",id},{"result",new Dictionary<string,object>()}});
+                waitYield.Cancel();
+            }
+            enqueue(line);
+            return null;
+        }
+    }
+    object CallNotifications(Dictionary<string,object> a,CancellationToken cancel) {
+        CancellationToken yield;
+        lock(requestGate) {
+            waitYield=new CancellationTokenSource();
+            if(queuedRequest!=null && queuedRequest())waitYield.Cancel();
+            yield=waitYield.Token;
+        }
+        try { return Notifications.McpCall(ResolveNotifications,a,cancel,yield,notificationSession); }
+        finally {
+            CancellationTokenSource done;
+            lock(requestGate) { done=waitYield;waitYield=null; }
+            done.Dispose();
+        }
     }
     static int[] Receivers() {
         var found=new List<int>();
@@ -65,34 +162,60 @@ sealed class McpServer {
     static void Log(string message) { if(!Quiet)Console.Error.WriteLine("phoneport mcp: "+message); }
 
     internal static int Run(string[] args) {
-        int pid=0,side=1280;bool keep=false,front=false;
+        int pid=0,side=1280;bool keep=false,front=false,notes=false;
         for(int i=1;i<args.Length;i++) {
             // Keeping PhonePort in front only means something for foreground input, so it selects it.
             if(args[i]=="--keep-focus")keep=front=true;
             else if(args[i]=="--foreground")front=true;
+            else if(args[i]=="--notifications")notes=true;
             else if(args[i]=="--pid") { if(++i>=args.Length || !Int32.TryParse(args[i],out pid) || pid<1)throw new ArgumentException("Use --mcp --pid PID with one positive receiver PID"); }
             else if(args[i]=="--max-side") { if(++i>=args.Length || !Int32.TryParse(args[i],out side) || side<320 || side>4096)throw new ArgumentException("Use --mcp --max-side N with N from 320 to 4096"); }
             else throw new ArgumentException("Unknown --mcp option: "+args[i]);
         }
-        var server=new McpServer(pid,keep,side,front);
+        var server=new McpServer(pid,keep,side,front,notes);
         // Standard output carries protocol messages only, one JSON object per line, UTF-8.
         // Anything else this process prints goes to standard error.
         var input=new StreamReader(Console.OpenStandardInput(),new UTF8Encoding(false));
         var output=new StreamWriter(Console.OpenStandardOutput(),new UTF8Encoding(false));
         output.NewLine="\n";output.AutoFlush=true;
         Console.SetOut(Console.Error);
-        Log("server "+Version()+" ready on standard input and output; "+(front?"foreground":"background")+" input");
-        for(;;) {
-            string line;
-            try { line=input.ReadLine(); }
-            catch(IOException e) { Log("the client closed the input stream: "+e.Message);return 0; }
-            if(line==null)break;
+        Log("server "+Version()+" ready on standard input and output; "+(front?"foreground":"background")+" input"+(server.notifications?"; phoneport_notifications listed":""));
+        return server.Serve(input,output);
+    }
+    // Reads requests from input and writes one reply line each to output. The self-test runs it
+    // on its own streams.
+    internal int Serve(TextReader input,TextWriter output) {
+        TextWriter errors=Console.Error;
+        // A reader thread keeps reading while a request runs, so that notifications/cancelled
+        // can end a long phoneport_notifications wait, a ping is answered during that wait, and
+        // another request ends the wait early. Requests still run one at a time, in order.
+        var lines=new System.Collections.Concurrent.BlockingCollection<string>();
+        queuedRequest=()=>lines.ToArray().Any(queued=>{object id;bool ping;return Request(queued,out id,out ping);});
+        Exception ended=null;
+        var reader=new Thread(()=>{
+            try {
+                for(;;) {
+                    string line=input.ReadLine();
+                    if(line==null)break;
+                    string problem=Watch(line);
+                    if(problem!=null && !Quiet)errors.WriteLine("phoneport mcp: "+problem);
+                    string now=Arrive(line,lines.Add);
+                    if(now!=null)lock(output)output.WriteLine(now);
+                }
+            }
+            catch(Exception e) { ended=e; }
+            finally { lines.CompleteAdding(); }
+        });
+        reader.IsBackground=true;reader.Start();
+        foreach(string line in lines.GetConsumingEnumerable()) {
             if(line.Trim().Length==0)continue;
-            string reply=server.Handle(line);
+            string reply=Handle(line);
             if(reply==null)continue;
-            try { output.WriteLine(reply); }
+            try { lock(output)output.WriteLine(reply); }
             catch(IOException e) { Log("the client closed the connection: "+e.Message);return 0; }
         }
+        if(ended is IOException) { Log("the client closed the input stream: "+ended.Message);return 0; }
+        if(ended!=null)throw new InvalidOperationException("Reading standard input failed: "+ended.Message,ended);
         return 0;
     }
 
@@ -124,12 +247,17 @@ sealed class McpServer {
                 parameters=raw as Dictionary<string,object>;
                 if(parameters==null)return Error(id,-32600,"params must be an object");
             }
-            return Json.Serialize(new Dictionary<string,object>{{"jsonrpc","2.0"},{"id",id},{"result",Dispatch(method,parameters)}});
+            object result;
+            CancellationToken cancel=Begin(id);
+            try { result=Dispatch(method,parameters,cancel); }
+            finally { End(); }
+            if(result==null)return null; // the client cancelled this request: no reply
+            return Json.Serialize(new Dictionary<string,object>{{"jsonrpc","2.0"},{"id",id},{"result",result}});
         }
         catch(McpError e) { Log(e.Message);return Error(id,e.Code,e.Message); }
         catch(Exception e) { Log("internal error: "+e);return Error(id,-32603,"Internal error: "+e.Message); }
     }
-    object Dispatch(string method,Dictionary<string,object> p) {
+    object Dispatch(string method,Dictionary<string,object> p,CancellationToken cancel) {
         switch(method) {
             case "initialize":
                 object asked;p.TryGetValue("protocolVersion",out asked);
@@ -138,10 +266,10 @@ sealed class McpServer {
                     {"protocolVersion",version!=null && Versions.Contains(version)?version:Fallback},
                     {"capabilities",new Dictionary<string,object>{{"tools",new Dictionary<string,object>{{"listChanged",false}}}}},
                     {"serverInfo",new Dictionary<string,object>{{"name","phoneport"},{"title","PhonePort"},{"version",Version()}}},
-                    {"instructions",Instructions(foreground)}};
+                    {"instructions",Instructions(foreground,notifications)}};
             case "ping":return new Dictionary<string,object>();
-            case "tools/list":return new Dictionary<string,object>{{"tools",Tools()}};
-            case "tools/call":return Call(p);
+            case "tools/list":return new Dictionary<string,object>{{"tools",Tools(notifications)}};
+            case "tools/call":return Call(p,cancel);
             default:throw new McpError(-32601,"Method not found: "+method);
         }
     }
@@ -200,6 +328,12 @@ sealed class McpServer {
                 "Coordinates are full-screenshot pixels. The batch stops at the first failure and nothing is retried. End a batch before any step that cannot be undone, and look. "+
                 "An input needs a picture less than a second old, so after a wait of about a second on a screen that has stopped moving the next command is refused: put that command in a new call.",
                 false,new Dictionary<string,object>{{"commands",Field("string","The commands, separated by semicolons. Example: tap 120 640; wait 500; type \"hello\"; key enter")},{"wait_ms",wait()}},"commands")};
+    }
+    // The eight phone tools, plus phoneport_notifications at the end when it is listed.
+    internal static List<object> Tools(bool notifications) {
+        var tools=Tools();
+        if(notifications)tools.Add(Notifications.Tool());
+        return tools;
     }
 
     static double Number(Dictionary<string,object> a,string name,double low,double high,bool integer=false) {
@@ -317,10 +451,10 @@ sealed class McpServer {
         else info["warning"]=text;
     }
 
-    object Call(Dictionary<string,object> p) {
+    object Call(Dictionary<string,object> p,CancellationToken cancel) {
         object named;p.TryGetValue("name",out named);
         string name=named as string;
-        var tool=Tools().OfType<Dictionary<string,object>>().FirstOrDefault(t=>(string)t["name"]==name);
+        var tool=Tools(notifications).OfType<Dictionary<string,object>>().FirstOrDefault(t=>(string)t["name"]==name);
         if(name==null || tool==null)throw new McpError(-32602,"Unknown tool: "+name);
         object raw;
         var a=new Dictionary<string,object>();
@@ -328,6 +462,8 @@ sealed class McpServer {
             a=raw as Dictionary<string,object>;
             if(a==null)throw new McpError(-32602,"arguments must be an object");
         }
+        // Checks its own arguments; every result carries the untrusted-text preamble first.
+        if(name==Notifications.ToolName)return CallNotifications(a,cancel);
         try {
             var schema=(Dictionary<string,object>)tool["inputSchema"];
             var allowed=(Dictionary<string,object>)schema["properties"];

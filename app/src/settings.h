@@ -45,6 +45,14 @@ struct Settings {
     // Bluetooth control used so far, and whether the line has been shown.
     int rateControlSessions = 0;
     bool rateNudgeShown = false;
+    // Receiver > Show iPhone notifications: the notification reader and its in-memory store.
+    bool showNotifications = false;
+    // Receiver > Let agents read notifications…: the local notification pipe. Needs showNotifications.
+    bool shareNotifications = false;
+    // Receiver > Notification apps: ';'-separated app identifiers; empty means all apps.
+    std::string notificationApps;
+    // The one-time explanation before sharing was accepted.
+    bool notificationsExplained = false;
 
     void Load();
     void Save() const;
@@ -62,6 +70,11 @@ void SetSettingsReadOnly(bool readOnly);
 std::wstring ClassicDataDir();
 // Writes the data folder, and what the first packaged run carried over, to the log.
 void LogDataFolder();
+
+// Settings::notificationApps as a list, and back. Only identifiers of letters, digits, '.', '-'
+// and '_' (at most 128 characters each, at most 64 of them) are kept.
+std::vector<std::string> NotificationAppList(const std::string& saved);
+std::string NotificationAppText(const std::vector<std::string>& apps);
 
 std::string WideToUtf8(const std::wstring& text);
 std::wstring Utf8ToWide(const std::string& text);

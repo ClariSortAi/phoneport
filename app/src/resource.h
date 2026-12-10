@@ -10,6 +10,14 @@
 #define IDM_RESTART 40002
 #define IDM_OPEN_LOG_FOLDER 40003
 #define IDM_EXIT 40004
+// Receiver > Show iPhone notifications (reader and store), Let agents read notifications… (the
+// local pipe; greyed unless the first is on), and Notification apps > All apps.
+#define IDM_SHOW_NOTIFICATIONS 40005
+#define IDM_SHARE_NOTIFICATIONS 40006
+#define IDM_NOTIFICATION_APPS 40007
+// Receiver > Notification apps: one id per app listed, in the order SyncMenu lists them.
+#define IDM_NOTIFICATION_APP_FIRST 40200
+#define IDM_NOTIFICATION_APP_COUNT 64
 #define IDM_FPS_30 40010
 #define IDM_FPS_60 40011
 #define IDM_DECODER_AUTO 40020
@@ -23,6 +31,9 @@
 #define IDM_SHOW_STATUS 40043
 // View > Mute iPhone sound: silences the PC's speakers only. Recordings keep the sound.
 #define IDM_MUTE_SOUND 40044
+// View > Notifications panel: shows or hides the list of iPhone notifications beside the picture.
+// Greyed unless Show iPhone notifications is on.
+#define IDM_NOTIFICATIONS_PANEL 40045
 #define IDM_ABOUT 40051
 #define IDM_SETUP_GUIDE 40052
 // Microsoft Store installs in trial (and --selftest-license): Help menu and the unlock panel's button.

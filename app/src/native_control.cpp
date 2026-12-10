@@ -1,5 +1,7 @@
 #include "native_control.h"
 #include "native_hid_backend.h"
+#include "ancs_client.h"
+#include "notification_store.h"
 #include "backend_status.h"
 #include "phone_pairs.h"
 #include "subscriber_selection.h"
@@ -50,6 +52,23 @@ struct NativeControl::Impl {
     uint64_t lostBannerUntil=0;
     std::string loggedStatus; // last backend status written to the log while pairing
     std::atomic<bool> processing{false};
+    // Set while HID reports may be going out: an action, a release, or a press still held. The
+    // notification reader starts no Bluetooth request while it is set. Worker writes; lock-free.
+    // Shared with the reader, which can outlive this object while it finishes its teardown.
+    std::shared_ptr<std::atomic<bool>> sendingFlag=std::make_shared<std::atomic<bool>>(false);
+    std::atomic<bool>& sending=*sendingFlag;
+    // iPhone notifications: what the UI asked for (mutex), and the reader (worker only), which
+    // exists only while a store is set.
+    std::shared_ptr<NotificationStore> notifyStore;
+    AncsClient::LogFn notifyLog;
+    bool notifyChanged=false;
+    std::unique_ptr<AncsClient> ancs;
+    // Readers asked to stop that may still be finishing (worker only; Shutdown after the join).
+    std::vector<std::unique_ptr<AncsClient>> retiredReaders;
+    // Every reader logs through this gate. Shutdown closes it, so a reader still finishing after
+    // PhonePort has shut its log down writes nothing.
+    struct NotifyLogGate { std::mutex m; bool open=true; };
+    std::shared_ptr<NotifyLogGate> notifyGate=std::make_shared<NotifyLogGate>();
     IgnoredLog ignoredLog;    // which ignored inputs get a log line
 
     // Input that PhonePort ignores or throws away is logged, so a press that did nothing can be traced.
@@ -81,7 +100,35 @@ struct NativeControl::Impl {
         LogDiscarded(preDiscarded);
         queue.Focus(false); state.focused=false; stop=true;
     }
+    // Worker only. Asks the reader to stop without waiting for it (it finishes its teardown on its
+    // own thread; ReapReaders and Shutdown join it), and starts a new one for `store`, or none
+    // for nullptr. Queued input never waits on a reader.
+    void ApplyNotifications(std::shared_ptr<NotificationStore> store, AncsClient::LogFn log) {
+        if (ancs) { ancs->Stop(); retiredReaders.push_back(std::move(ancs)); }
+        if (!store) return;
+        try {
+            auto gate=notifyGate;
+            AncsClient::LogFn gated=[gate,sink=std::move(log)](const char* level,const std::string& line){
+                std::lock_guard<std::mutex> lock(gate->m);
+                if(gate->open && sink)sink(level,line);
+            };
+            ancs=std::make_unique<AncsClient>(store,std::move(gated));
+            ancs->SetInputBusy(sendingFlag);
+            inspectAt=0; // give it the selected phone at the next pass
+        } catch (const std::exception& error) {
+            LOGE("[NOTIFY] the notification reader could not start (%s); state error",error.what());
+            store->SetState(NotifyState::Error);
+        }
+    }
+    // Worker only. Joins the readers that have ended; one still finishing is left alone (no wait).
+    void ReapReaders() {
+        for(auto it=retiredReaders.begin();it!=retiredReaders.end();){
+            if((*it)->Finished())it=retiredReaders.erase(it); else ++it;
+        }
+    }
     void Close() { // worker only
+        if (ancs) ancs->SetTarget(std::wstring(),std::string());
+        sending=true;
         auto current = std::atomic_exchange(&backend,std::shared_ptr<NativeHidBackend>{});
         if (current) current->Shutdown(); // releases precede withdrawal
         held=false;
@@ -97,7 +144,7 @@ struct NativeControl::Impl {
           } else LOGI("[CONTROL] Older action canceled; preserving newer focused input");}
         // A newer epoch may be queued, but its action has not run yet. Release
         // only the old held state before the worker starts that new action.
-        auto current=std::atomic_load(&backend);if(current)current->Stop();held=false;
+        auto current=std::atomic_load(&backend);if(current){sending=true;current->Stop();}held=false;
     }
     void Loop() {
         try {
@@ -107,19 +154,34 @@ struct NativeControl::Impl {
             return;
         }
         for (;;) {
-            bool doPair,doDisconnect,doStop,quit,doReopen,doRefresh;
+            bool doPair,doDisconnect,doStop,quit,doReopen,doRefresh,doNotify;
             std::string doBind;
             std::optional<ControlAction> action;
+            std::shared_ptr<NotificationStore> notifyWanted;
+            AncsClient::LogFn notifyLogWanted;
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 if(queue.Size()==0)wake.wait_for(lock,std::chrono::milliseconds(30));
                 quit=quitting; doPair=pair; pair=false; doDisconnect=disconnect; disconnect=false;
                 doReopen=reopen; reopen=false; doRefresh=refresh; refresh=false;
                 doStop=stop; stop=false; doBind.swap(bind);
+                doNotify=notifyChanged; notifyChanged=false;
+                if(doNotify){notifyWanted=notifyStore;notifyLogWanted=notifyLog;}
             }
-            struct ActionDone { std::atomic<bool>& flag; ~ActionDone(){flag=false;} } actionDone{processing};
+            // After each pass, the reader may send again unless a press is still held.
+            struct ActionDone { std::atomic<bool>& flag; std::atomic<bool>& sending; const bool& held;
+                ~ActionDone(){flag=false;sending=held;} } actionDone{processing,sending,held};
             try {
-                if (quit) { Close(); break; }
+                ReapReaders();
+                if (quit) { Close(); ApplyNotifications(nullptr,{}); break; } // Close releases held keys first
+                {
+                    // Held keys are released first in each pass, before the reader is changed.
+                    auto holder=std::atomic_load(&backend);
+                    if (holder && (doStop || (held && (!queue.Armed() || GetTickCount64()>=holdLimit)))) {
+                        sending=true; holder->Stop(); held=false;
+                    }
+                }
+                if (doNotify) ApplyNotifications(std::move(notifyWanted),std::move(notifyLogWanted));
                 if (doDisconnect) {
                     Close();
                     {std::lock_guard<std::mutex> lock(mutex); state.message="Bluetooth control disconnected"; pairBannerUntil=0; lostBannerUntil=0;}
@@ -127,9 +189,6 @@ struct NativeControl::Impl {
                     if (!doPair && !doReopen && doBind.empty()) continue;
                 }
                 auto current=std::atomic_load(&backend);
-                if (current && (doStop || (held && (!queue.Armed() || GetTickCount64()>=holdLimit)))) {
-                    current->Stop(); held=false;
-                }
                 // doReopen: a remembered phone began to mirror. Its Bluetooth can only reach a
                 // published service, and the window from the last Pair click may have closed.
                 if (doPair || doReopen) {
@@ -183,7 +242,7 @@ struct NativeControl::Impl {
                         // The mirror now comes from another iPhone. Let go of this one without closing
                         // Bluetooth: it stays connected, so switching back needs no pairing.
                         const std::string left=view.bound;
-                        current->Unbind(); held=false; view=current->Inspect();
+                        sending=true; current->Unbind(); held=false; view=current->Inspect();
                         LOGI("[CONTROL] Released phone %s; the mirror comes from another iPhone",left.c_str());
                         std::lock_guard<std::mutex> lock(mutex);
                         state.bound.clear();state.ready=false;
@@ -210,6 +269,8 @@ struct NativeControl::Impl {
                         }
                     }
                     bool lost=false;
+                    bool linkUp=false;      // the selected phone's input link is subscribed (for the reader)
+                    std::string selectedNow;
                     {
                         std::lock_guard<std::mutex> lock(mutex);
                         const size_t prevPeerCount = state.peers.size();
@@ -224,6 +285,7 @@ struct NativeControl::Impl {
                         state.published=view.published;
                         const auto selected=UniqueSubscriber(state.peers,[&](const auto& peer){return peer.token==state.bound;});
                         const bool subscribed=!state.bound.empty() && view.bound==state.bound && selected!=state.peers.end();
+                        linkUp=subscribed; selectedNow=state.bound;
                         const bool ready=subscribed && link.Matches(state.bound);
                         if(ready!=state.ready)LOGI("[CONTROL] Ready=%d; matching Bluetooth and AirPlay identities",ready?1:0);
                         state.ready=ready;
@@ -269,10 +331,20 @@ struct NativeControl::Impl {
                         // Pending input is dropped, but the phone window keeps the keyboard: when the same
                         // phone is selected again a moment later, control resumes without another click.
                         {std::lock_guard<std::mutex> lock(mutex); DropInput(); state.bound.clear(); state.ready=false;}
-                        current->Unbind(); held=false;
+                        if (ancs) ancs->SetTarget(std::wstring(),std::string());
+                        sending=true; current->Unbind(); held=false;
                         current->OpenDiscovery(120); // while no phone is connected, wait two minutes, as after Pair
                         inspectAt=0;
                         continue;
+                    }
+                    // The notification reader follows the selected phone while its input link is up
+                    // ("subscribed", not "ready": a mirror that stops must not end it). An unchanged
+                    // phone is ignored by SetTarget; another phone or none ends the session and
+                    // wipes the store. SelectedPhone makes no Bluetooth call.
+                    if (ancs) {
+                        const NativeHidSelected selected=current->SelectedPhone();
+                        const bool want=linkUp && selected.connected && selected.fingerprint==selectedNow;
+                        ancs->SetTarget(want?selected.deviceId:std::wstring(),want?selected.fingerprint:std::string());
                     }
                 }
                 // Pop the next queued action AFTER Poll/Inspect so a slow BLE inspection never
@@ -281,6 +353,7 @@ struct NativeControl::Impl {
                     std::lock_guard<std::mutex> lock(mutex);
                     action = queue.Pop(GetTickCount64());
                     processing = action.has_value();
+                    if (action) sending = true;
                     if (queue.LastFailure() == ControlQueue::Failure::Expired) {
                         LOGW("[INPUT] a queued action expired before it was sent; remaining input was discarded");
                         DropInput(queue.LastDiscarded());
@@ -290,7 +363,7 @@ struct NativeControl::Impl {
                     }
                 }
                 if (doStop) {
-                    current->Stop(); held = false;
+                    sending = true; current->Stop(); held = false;
                 }
                 if (action) {
                     const uint64_t now = GetTickCount64();
@@ -360,6 +433,16 @@ void NativeControl::Start(const std::string& pairs,std::string rememberedPhone,s
 void NativeControl::Shutdown(){
     {std::lock_guard<std::mutex> lock(impl_->mutex);impl_->quitting=true;impl_->DropInput();}
     impl_->Cancel();if(impl_->worker.joinable())impl_->worker.join();
+    // The control thread has ended. A notification reader it let go of may still be writing CCCD
+    // None to the phone (two writes of at most 1 s each): wait for it here, at most 3 s in all,
+    // then close the log gate so a reader still running writes nothing after the log has ended.
+    const uint64_t end=GetTickCount64()+3000;
+    for(auto& reader:impl_->retiredReaders){
+        const uint64_t now=GetTickCount64();
+        reader->Join(now<end?static_cast<unsigned>(end-now):0u);
+    }
+    impl_->retiredReaders.clear(); // one still running is left to finish on its own and says so
+    {std::lock_guard<std::mutex> lock(impl_->notifyGate->m);impl_->notifyGate->open=false;}
 }
 void NativeControl::Pair(){
     {std::lock_guard<std::mutex> lock(impl_->mutex);impl_->DropInput();impl_->focused=false;impl_->pair=true;impl_->link.OnPair();}
@@ -478,6 +561,12 @@ void NativeControl::Sender(const std::string& identity){
     if(changed)LOGI("[CONTROL] Mirror sender %s; %s",token.empty()?"unknown":token.c_str(),
         known?("its phone is "+wanted).c_str():"no phone is remembered for it");
     impl_->Cancel();
+}
+void NativeControl::ShowNotifications(std::shared_ptr<NotificationStore> store,
+                                      std::function<void(const char*,const std::string&)> log){
+    {std::lock_guard<std::mutex> lock(impl_->mutex);
+      impl_->notifyStore=std::move(store);impl_->notifyLog=std::move(log);impl_->notifyChanged=true;}
+    impl_->wake.notify_one();
 }
 NativeControlState NativeControl::State()const{
     std::lock_guard<std::mutex>lock(impl_->mutex);

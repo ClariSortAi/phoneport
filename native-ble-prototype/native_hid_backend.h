@@ -11,6 +11,15 @@ struct NativeHidView {
     std::string bound;
     bool published = false, persistent = false;
 };
+// The selected phone, for the in-process notification reader (AncsClient::SetTarget).
+// deviceId is the raw Windows device id: never log it, never write it anywhere.
+// connected: keyboard, mouse and absolute reports are subscribed on active sessions and the
+// device reports Connected (the control worker's "subscribed").
+struct NativeHidSelected {
+    std::wstring deviceId;
+    std::string fingerprint;
+    bool connected = false;
+};
 
 class NativeHidBackend {
 public:
@@ -31,6 +40,7 @@ public:
     void Unbind();                     // release and deselect; the service and every subscription stay
     void EnableOneAction();            // expires in two seconds
     NativeHidView Inspect();           // worker only; resolves names without pairing
+    NativeHidSelected SelectedPhone() const; // worker only, after Inspect; no Bluetooth calls or waits
     void KeepPublishedWhileBound(bool keep); // GUI connected mode; CLI defaults false
     void SetActionGuard(std::function<bool()> guard); // checks queued action lease before each send
     void CancelInput();               // thread safe; no Bluetooth calls or waits

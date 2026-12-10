@@ -1,8 +1,11 @@
 #pragma once
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 #include "control_queue.h"
+
+class NotificationStore;
 
 struct ControlPeer {
     std::string token, name;
@@ -42,6 +45,14 @@ public:
     // Reports a pre-submission text refusal without disarming focus or dropping queued input.
     void NotifyInputError(const std::string& message);
     NativeControlState State() const;
+    // iPhone notifications. A store makes the control thread run the notification reader
+    // (AncsClient) on the selected phone while its input link is up, and pause it while input is
+    // sent; nullptr asks the reader to stop. The control thread never waits for a reader: it
+    // finishes its teardown on its own thread, and Shutdown waits at most 3 s for one still
+    // finishing. `log` gets "[NOTIFY] ..." lines on the reader's thread, until Shutdown returns.
+    // Returns at once; the control thread applies it within about 30 ms.
+    void ShowNotifications(std::shared_ptr<NotificationStore> store,
+                           std::function<void(const char* level, const std::string& line)> log = {});
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
