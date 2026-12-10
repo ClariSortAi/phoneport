@@ -10,7 +10,53 @@
 #include <cmath>
 #include "key_strokes.h"
 
-enum class ControlKind { Point, Click, Down, Up, ScrollUp, ScrollDown, Text, Key, Home, Secondary };
+enum class ControlKind { Point, Click, Down, Up, ScrollUp, ScrollDown, Text, Key, Home, Secondary, ScrollLeft, ScrollRight };
+inline bool IsScroll(ControlKind kind) {
+    return kind == ControlKind::ScrollUp || kind == ControlKind::ScrollDown || kind == ControlKind::ScrollLeft || kind == ControlKind::ScrollRight;
+}
+// One PC wheel notch goes to the phone as HID ticks on the relative mouse report (wheel byte and
+// AC pan byte), which scroll with AssistiveTouch's Perform Touch Gestures on or off (seen on iOS
+// 26; on iOS 27.2.1 seen with it off). Seen on an
+// iPhone 11 on 2026-12-10: wheel byte -1 moves the content down (towards the top of a list), as
+// a PC wheel turned up; 5 ticks moved a list about 170 to 240 px of a 1080 px picture; 8 pan
+// ticks turned a Home Screen page.
+constexpr int kWheelTicksPerNotch = 3;
+constexpr int kPanTicksPerNotch = 8;
+// The pan sign for "scroll right" (WM_MOUSEHWHEEL positive). Confirmed on an iPhone 15 Pro Max,
+// iOS 27.2.1, on 2026-12-10: iosctl page right showed the next Home Screen page and page left
+// came back to the first.
+constexpr int kPanRightSign = +1;
+struct ScrollTicks { int wheel = 0, pan = 0, count = 0; };
+// The ticks for one notch of a scroll kind; count 0 for any other kind.
+inline ScrollTicks TicksFor(ControlKind kind) {
+    switch (kind) {
+    case ControlKind::ScrollUp: return {-1, 0, kWheelTicksPerNotch};
+    case ControlKind::ScrollDown: return {+1, 0, kWheelTicksPerNotch};
+    case ControlKind::ScrollRight: return {0, kPanRightSign, kPanTicksPerNotch};
+    case ControlKind::ScrollLeft: return {0, -kPanRightSign, kPanTicksPerNotch};
+    default: return {};
+    }
+}
+// The scroll kind for whole notches from WM_MOUSEWHEEL (vertical) or WM_MOUSEHWHEEL: a positive
+// Windows delta is a wheel turned up (ScrollUp) or a scroll to the right.
+inline ControlKind WheelKind(bool vertical, int notches) {
+    return vertical ? (notches > 0 ? ControlKind::ScrollUp : ControlKind::ScrollDown)
+                    : (notches > 0 ? ControlKind::ScrollRight : ControlKind::ScrollLeft);
+}
+// Notches that arrive while a scroll of the same kind at the same point still waits join it, so
+// a 12-notch iosctl flick posted 120 ms apart fits in the two scroll actions that may wait. One
+// action holds up to 18 ticks: 6 vertical notches or 2 horizontal ones. Each notch still goes to
+// the phone as its own hover and ticks (native_control.cpp), as a single notch always did.
+constexpr int kScrollTicksPerAction = 18;
+inline int MaxNotches(ControlKind kind) {
+    const int count = TicksFor(kind).count;
+    return count ? std::max(1, kScrollTicksPerAction / count) : 0;
+}
+// Deadline budget for scrolling at the slow end of BLE (about 10 reports a second): per notch
+// the hover, the ticks and Stop's three releases, plus the 60 ms dwell; once per action a long
+// pointer jump may settle for up to 800 ms (native_hid_backend.cpp kSettleCapMs).
+constexpr uint64_t kScrollReportMs = 100, kScrollSettleMs = 800;
+inline uint64_t NotchMs(ControlKind kind) { return 60 + kScrollReportMs * uint64_t(TicksFor(kind).count + 4); }
 // WM_MOUSEWHEEL may deliver fractions of a 120-unit notch. Carry only the
 // current focused picture's short-lived remainder, never a previous gesture.
 class WheelSteps {
@@ -19,7 +65,7 @@ public:
     int Add(int delta,uint64_t generation,uint64_t now) {
         if(generation!=generation_ || now<last_ || now-last_>500)remainder_=0;
         generation_=generation;last_=now;
-        // ponytail: bound a single event to four swipes; no new gesture queue.
+        // ponytail: bound a single event to four notches; no new gesture queue.
         remainder_+=std::clamp(delta,-480,480);
         const int steps=remainder_/120;remainder_%=120;return steps;
     }
@@ -35,7 +81,40 @@ struct ControlAction {
     uint64_t epoch = 0, deadline = 0;
     std::string text; // Text only: UTF-8
     size_t strokes = 0; // Text only: keystrokes in text, kept by the queue
+    int notches = 1; // scroll kinds only: notches joined into this action, kept by the queue
 };
+inline uint64_t ScrollMs(const ControlAction& action) {
+    return kScrollSettleMs + uint64_t(std::max(1, action.notches)) * NotchMs(action.kind);
+}
+// Queued text can be notification text (the app's name in "Open <app> on the iPhone"), so the
+// queue zeroes a text buffer before it is freed or reused. Volatile stores are not optimized away.
+inline void WipeQueuedText(std::string& s) {
+    if (s.capacity()) {
+        s.resize(s.capacity());
+        volatile char* p = &s[0];
+        for (size_t i = 0; i < s.size(); ++i) p[i] = 0;
+    }
+    s.clear();
+}
+// Removes the first n bytes and zeroes the bytes the shorter text no longer uses.
+inline void EraseFrontWiped(std::string& s, size_t n) {
+    n = std::min(n, s.size());
+    const size_t old = s.size();
+    s.erase(0, n);
+    s.resize(old);
+    volatile char* p = &s[0];
+    for (size_t i = old - n; i < old; ++i) p[i] = 0;
+    s.resize(old - n);
+}
+// Appends src; when dst must grow, its old buffer is zeroed before it is freed.
+inline void AppendWiped(std::string& dst, const std::string& src) {
+    if (dst.capacity() - dst.size() >= src.size()) { dst += src; return; }
+    std::string grown;
+    grown.reserve(std::max(dst.size() + src.size(), dst.capacity() * 2));
+    grown.append(dst).append(src);
+    WipeQueuedText(dst);
+    dst.swap(grown);
+}
 // Pending text the queue holds, in characters. A character costs one or two keystrokes
 // (a dead accent is two), and each keystroke is a press and a release report.
 constexpr size_t kTextLimit = 4096;
@@ -46,12 +125,17 @@ constexpr uint64_t kTextMsPerStroke = 320;
 // Keystrokes per chunk. Each chunk takes a fresh two-second backend lease, and eight
 // reports fit in it at the slow end, as four ASCII characters always did.
 constexpr size_t kChunkStrokes = 4;
+// Both walk the text in place: no decoded copy is left on the heap.
 inline size_t TextStrokes(std::string_view utf8) {
     size_t strokes = 0;
-    for (const auto c : keys::DecodeUtf8(utf8)) strokes += std::max<size_t>(1, keys::StrokeCount(c));
+    for (size_t pos = 0; pos < utf8.size();) strokes += std::max<size_t>(1, keys::StrokeCount(keys::NextUtf8(utf8, pos)));
     return strokes;
 }
-inline size_t TextChars(std::string_view utf8) { return keys::DecodeUtf8(utf8).size(); }
+inline size_t TextChars(std::string_view utf8) {
+    size_t chars = 0;
+    for (size_t pos = 0; pos < utf8.size(); ++chars) keys::NextUtf8(utf8, pos);
+    return chars;
+}
 // Queue mutation is serialized by its owner. Valid() is also used by the BLE
 // send path and reads only atomics, allowing focus loss to invalidate an action.
 class ControlQueue {
@@ -61,20 +145,26 @@ public:
         armed_.store(false);
         epoch_.fetch_add(1);
         lastDiscarded_ = actions_.size();
+        for (auto& queued : actions_) WipeQueuedText(queued.text);
         actions_.clear();
-        textChars_=0;failure_=Failure::None;
+        textChars_=0;failure_=Failure::None;scrollBusyUntil_=0;
         armed_.store(enabled);
     }
     bool Armed() const { return armed_.load(); }
     bool Push(ControlAction action, uint64_t now) {
+        // The caller's copy of any text is zeroed on every return path.
+        struct ArgWipe { std::string& text; ~ArgWipe() { WipeQueuedText(text); } } argWipe{action.text};
         if (!Armed()) return false;
-        size_t queuedTextStrokes = 0;
+        size_t queuedTextStrokes = 0, queuedScrolls = 0;
+        // Scrolling ahead of this action: the one being sent, then the queued ones.
+        uint64_t scrollAhead = now < scrollBusyUntil_ ? scrollBusyUntil_ - now : 0;
         for (const auto& queued : actions_) {
             if (queued.kind == ControlKind::Text) queuedTextStrokes += queued.strokes;
+            if (IsScroll(queued.kind)) { scrollAhead += ScrollMs(queued); ++queuedScrolls; }
         }
         // A text job's deadline grows with all queued keystrokes ahead of and inside it, never less than 30 s.
-        const auto textDeadline=[now](size_t totalStrokes){return now+std::max<uint64_t>(30000,kTextMsPerStroke*totalStrokes);};
-        const uint64_t aheadBudget = kTextMsPerStroke * queuedTextStrokes;
+        const auto textDeadline=[now,scrollAhead](size_t totalStrokes){return now+scrollAhead+std::max<uint64_t>(30000,kTextMsPerStroke*totalStrokes);};
+        const uint64_t aheadBudget = kTextMsPerStroke * queuedTextStrokes + scrollAhead;
         action.epoch = epoch_.load();
         action.deadline = now + 2000 + aheadBudget;
         if(action.kind==ControlKind::Text){
@@ -85,23 +175,30 @@ public:
             action.strokes=TextStrokes(action.text);
             const size_t totalStrokes = queuedTextStrokes + action.strokes;
             if(!actions_.empty() && actions_.back().kind==ControlKind::Text){
-                auto& back=actions_.back();back.text+=action.text;back.strokes+=action.strokes;
+                auto& back=actions_.back();AppendWiped(back.text,action.text);back.strokes+=action.strokes;
                 back.deadline=std::max(back.deadline,textDeadline(totalStrokes));return true;
             }
             action.deadline=textDeadline(totalStrokes);
         }
-        // ponytail: a swipe takes ~0.5-1 s over BLE, so more than two pending total
-        // (even alternating directions) would pass the deadline and stop control.
-        if((action.kind==ControlKind::ScrollUp || action.kind==ControlKind::ScrollDown) &&
-           std::count_if(actions_.begin(),actions_.end(),[](const ControlAction& queued){
-               return queued.kind==ControlKind::ScrollUp || queued.kind==ControlKind::ScrollDown;
-           })>=2)
-            return true;
+        if(IsScroll(action.kind)){
+            // A notch of wheel or pan ticks takes ~0.3-1 s over BLE. A notch joins the last
+            // queued action when it is the same scroll at the same point; otherwise at most two
+            // scroll actions wait (any directions) and a notch beyond them is dropped and counted.
+            action.notches=1;
+            if(!actions_.empty()){
+                auto& back=actions_.back();
+                if(back.kind==action.kind && back.x==action.x && back.y==action.y && back.notches<MaxNotches(action.kind)){
+                    ++back.notches;back.deadline+=NotchMs(action.kind);return true;
+                }
+            }
+            if(queuedScrolls>=2){++droppedScrolls_;return true;}
+            action.deadline+=ScrollMs(action);
+        }
         if (action.kind == ControlKind::Point && !actions_.empty() && actions_.back().kind == ControlKind::Point)
             actions_.back() = action;
         else {
             if (actions_.size() >= 32) { Focus(false);failure_=Failure::QueueFull; return false; }
-            actions_.push_back(action);
+            actions_.push_back(std::move(action));
         }
         return true;
     }
@@ -114,33 +211,38 @@ public:
     }
     std::optional<ControlAction> Pop(uint64_t now) {
         while (!actions_.empty()) {
-            auto value = actions_.front();
-            if (!Valid(value,now)) {
+            auto& front=actions_.front();
+            if (!Valid(front,now)) {
                 // Drop an expired hover move silently instead of killing control after a long paste.
-                if (value.kind == ControlKind::Point && Armed() && value.epoch == epoch_.load()) {
+                if (front.kind == ControlKind::Point && Armed() && front.epoch == epoch_.load()) {
                     actions_.pop_front();
                     continue;
                 }
                 Focus(false);failure_=Failure::Expired; return {};
             }
+            // Copy everything but the text, which is copied only as far as this chunk goes.
+            std::string whole;whole.swap(front.text);
+            auto value = front;
+            front.text.swap(whole);
+            // What is sent next decides how long the sender stays busy with scrolling.
+            scrollBusyUntil_ = IsScroll(value.kind) ? now + ScrollMs(value) : 0;
             if(value.kind==ControlKind::Text){
                 // Short chunks retain the original job deadline and ordering. Each
                 // chunk acquires a fresh backend action lease, never an input replay.
                 // A chunk ends on a character boundary and holds at most kChunkStrokes
                 // keystrokes, but always at least one character.
-                const auto& whole=actions_.front().text;
                 size_t bytes=0,strokes=0,chars=0;
-                while(bytes<whole.size()){
+                while(bytes<front.text.size()){
                     size_t next=bytes;
-                    const char32_t ch=keys::NextUtf8(whole,next);
+                    const char32_t ch=keys::NextUtf8(front.text,next);
                     const size_t cost=std::max<size_t>(1,keys::StrokeCount(ch));
                     if(chars>0 && strokes+cost>kChunkStrokes)break;
                     bytes=next;strokes+=cost;++chars;
                 }
-                value.text.resize(bytes);value.strokes=strokes;textChars_-=std::min(textChars_,chars);
-                auto& front=actions_.front();front.strokes-=std::min(front.strokes,strokes);
-                if(whole.size()>bytes)front.text.erase(0,bytes);
-                else actions_.pop_front();
+                value.text.assign(front.text,0,bytes);value.strokes=strokes;textChars_-=std::min(textChars_,chars);
+                front.strokes-=std::min(front.strokes,strokes);
+                if(front.text.size()>bytes)EraseFrontWiped(front.text,bytes);
+                else {WipeQueuedText(front.text);actions_.pop_front();}
             } else actions_.pop_front();
             return value;
         }
@@ -149,12 +251,16 @@ public:
     size_t Size() const { return actions_.size(); }
     size_t LastDiscarded() const { return lastDiscarded_; }
     Failure LastFailure()const{return failure_;}
+    // Scroll notches dropped because two scroll actions already waited, since the queue was made.
+    size_t DroppedScrolls() const { return droppedScrolls_; }
 private:
     std::atomic<uint64_t> epoch_{1};
     std::atomic<bool> armed_{false};
     std::deque<ControlAction> actions_;
     size_t textChars_=0;
     size_t lastDiscarded_=0;
+    size_t droppedScrolls_=0;
+    uint64_t scrollBusyUntil_=0; // the scroll action last popped is expected to be sent by then
     Failure failure_=Failure::None;
 };
 
@@ -206,20 +312,21 @@ inline const char* IgnoredText(IgnoredReason reason) {
     }
     return "";
 }
-// Presses, right-clicks, keys, text and Home are worth a line when they are ignored. Mouse moves
-// and releases are not: they follow every press, and hover alone would fill the log.
+// Presses, right-clicks, keys, text, Home and scroll notches are worth a line when they are ignored.
+// Mouse moves and releases are not: they follow every press, and hover alone would fill the log.
 inline bool LogsIgnored(ControlKind kind) {
     return kind == ControlKind::Down || kind == ControlKind::Secondary || kind == ControlKind::Key ||
-           kind == ControlKind::Text || kind == ControlKind::Home;
+           kind == ControlKind::Text || kind == ControlKind::Home || IsScroll(kind);
 }
 // Decides which ignored inputs get their line. Every press, right-click and Home does. A key or text
-// repeats at 30 a second while held, so it logs again for the same reason only after a second.
+// repeats at 30 a second while held, and a flick is many notches, so these log again for the same
+// reason only after a second.
 class IgnoredLog {
 public:
     static constexpr uint64_t kRepeatMs = 1000;
     bool ShouldLog(ControlKind kind, IgnoredReason reason, uint64_t now) {
         if (!LogsIgnored(kind)) return false;
-        if (kind == ControlKind::Key || kind == ControlKind::Text) {
+        if (kind == ControlKind::Key || kind == ControlKind::Text || IsScroll(kind)) {
             if (typed_ && reason == reason_ && now >= at_ && now - at_ < kRepeatMs) return false;
             typed_ = true; reason_ = reason; at_ = now;
         }

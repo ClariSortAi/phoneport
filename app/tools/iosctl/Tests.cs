@@ -103,6 +103,20 @@ static class Tests {
         var mapped=McpServer.MapBatch("tap 10 20; type 'a; b'; flick 1 2 3 4 200",new Size(100,200),new Size(200,400));
         Check(mapped.Count==3 && mapped[0][1]=="20.5" && mapped[0][2]=="40.5" && mapped[1][1]=="a; b" && mapped[2][4]=="8.5" && mapped[2][5]=="200",
             "MCP batch moves coordinates to phone pixels and leaves text and timing alone");
+        mapped=McpServer.MapBatch("flick 1 150 1 50; page right; swipe 1 2 3 4",new Size(100,200),new Size(200,400));
+        Check(mapped.Count==3 && mapped[0].Length==5 && mapped[0][2]=="300.5" && mapped[1].Length==2 && mapped[1][1]=="right" && mapped[2].Length==5,
+            "MCP batch keeps a flick without a duration at four arguments, so it can go as wheel notches");
+        Check(String.Join(" ",McpServer.SwipeWords(true,false,400,"1","2","3","4"))=="flick 1 2 3 4"
+            && String.Join(" ",McpServer.SwipeWords(true,true,250,"1","2","3","4"))=="flick 1 2 3 4 250"
+            && String.Join(" ",McpServer.SwipeWords(false,false,400,"1","2","3","4"))=="swipe 1 2 3 4 400",
+            "phoneport_swipe: flick alone may scroll by wheel, a flick with a duration is the fast drag, a swipe keeps its duration");
+        {string swipe=null;
+         foreach(object tool in McpServer.Tools())if((string)((Dictionary<string,object>)tool)["name"]=="phoneport_swipe")swipe=(string)((Dictionary<string,object>)tool)["description"];
+         Check(swipe!=null && swipe.Contains(McpServer.SwipeRule) && McpServer.Instructions(false).Contains(McpServer.SwipeRule) && McpServer.Instructions(true).Contains(McpServer.SwipeRule)
+             && McpServer.SwipeRule.Contains("A short drag works") && McpServer.SwipeRule.Contains("on iOS 26 the press holds when Perform Touch Gestures")
+             && McpServer.SwipeRule.Contains("on iOS 27 the iPhone releases a moving press after about 0.3 s") && McpServer.SwipeRule.Contains("do not repeat a failed slide-to-confirm")
+             && McpServer.SwipeRule.Contains("flick true") && McpServer.SwipeRule.Contains("long-press menu is not available"),
+             "phoneport_swipe and the instructions say a short drag works, how a long drag depends on the iOS version, that flick scrolls, and that a long press is not available");}
         Reject(()=>McpServer.MapBatch("tap 100 20",new Size(100,200),new Size(200,400)),"MCP batch coordinate outside the screenshot");
         Reject(()=>McpServer.MapBatch("",new Size(100,200),new Size(200,400)),"empty MCP batch");
         string awkward="it's \"quoted\"; ends with a backslash\\";
@@ -113,6 +127,65 @@ static class Tests {
         Reject(()=>new Plan(fullBatch,false),"user batch stays capped at 64 commands");
         Reject(()=>new Plan(new List<string[]>{new string[0]}),"empty word list");
         Reject(()=>new Plan(new List<string[]>{new[]{"wait","10"},new[]{"wake"}}),"batch rules apply to a batch built from words");
+    }
+    // Flicks and pages as wheel notches (receiver 1.1.0 and later): the arithmetic, the signs and
+    // when the old drag goes instead. Sends nothing.
+    static void WheelChecks() {
+        Check(Desktop.WheelReply==0x50503057 && Desktop.WheelMessage==0x020A && Desktop.HorizontalWheelMessage==0x020E && Desktop.Notch==120 && Desktop.NotchGapMs==120,
+            "the wheel probe answer and messages match the receiver's contract");
+        uint message;int delta,notches;
+        Check(Desktop.WheelPlan(250,800,250,300,1000,out message,out delta,out notches) && message==Desktop.WheelMessage && notches==8 && delta==-120,
+            "a finger moving up 500 of 1000 px is 8 notches scrolling down");
+        Check(Desktop.WheelPlan(250,300,250,800,1000,out message,out delta,out notches) && message==Desktop.WheelMessage && notches==8 && delta==120,
+            "a finger moving down scrolls up");
+        Check(Desktop.WheelPlan(250,500,250,497.5,1000,out message,out delta,out notches) && notches==1 && delta==-120,"a short flick is at least one notch");
+        Check(Desktop.WheelPlan(250,999,250,0,1000,out message,out delta,out notches) && notches==12,"a long flick is at most 12 notches");
+        Check(Desktop.WheelPlan(250,600,250,496,1000,out message,out delta,out notches) && notches==2
+            && Desktop.WheelPlan(250,600,250,509,1000,out message,out delta,out notches) && notches==1,"the notch count is rounded to the nearest whole notch");
+        Check(Desktop.WheelPlan(250,600,250,535,1000,out message,out delta,out notches) && notches==1,"one notch per 6.5% of the picture's height");
+        Check(Desktop.WheelPlan(800,500,200,500,1000,out message,out delta,out notches) && message==Desktop.HorizontalWheelMessage && notches==1 && delta==120,
+            "a finger moving left is one horizontal notch scrolling right");
+        Check(Desktop.WheelPlan(200,500,800,500,1000,out message,out delta,out notches) && message==Desktop.HorizontalWheelMessage && notches==1 && delta==-120,
+            "a finger moving right is one horizontal notch scrolling left");
+        Check(Desktop.WheelPlan(100,100,150,200,1000,out message,out delta,out notches) && message==Desktop.WheelMessage,"|dy| = 2|dx| counts as vertical");
+        Check(Desktop.WheelPlan(100,100,300,200,1000,out message,out delta,out notches) && message==Desktop.HorizontalWheelMessage,"|dx| = 2|dy| counts as horizontal");
+        Check(!Desktop.WheelPlan(100,100,300,300,1000,out message,out delta,out notches) && !Desktop.WheelPlan(100,100,160,200,1000,out message,out delta,out notches),
+            "a diagonal flick is not wheel notches");
+        Check(!Desktop.WheelPlan(100,100,100,100,1000,out message,out delta,out notches) && !Desktop.WheelPlan(1,1,1,9,0,out message,out delta,out notches),
+            "a flick with no length, or no picture, is not wheel notches");
+        // page right shows the page to the right, as the old drag from 88% to 12% width did.
+        Check(Desktop.WheelPlan(880,780,120,780,1000,out message,out delta,out notches) && Desktop.PageDelta(true)==delta && Desktop.PageDelta(false)==-delta,
+            "page right and left scroll the way their old drags did");
+        Check(Desktop.WheelParam(-120)==new IntPtr(0xFF880000L) && Desktop.WheelParam(120)==new IntPtr(120L<<16)
+            && (short)((Desktop.WheelParam(-120).ToInt64()>>16)&0xFFFF)==-120,"the signed delta goes in the high word of wParam");
+        // What Flick and Page post: message, sign, count and point together.
+        double px,py;
+        Check(Desktop.WheelPost(false,false,300,900,300,100,600,1000,out message,out delta,out notches,out px,out py)
+            && message==Desktop.WheelMessage && delta==-120 && notches==12 && px==300 && py==900,"a flick up scrolls down, at its start point, not its end point");
+        Check(Desktop.WheelPost(false,false,300,100,300,230,600,1000,out message,out delta,out notches,out px,out py)
+            && message==Desktop.WheelMessage && delta==120 && notches==2 && px==300 && py==100,"a flick down scrolls up at its start point");
+        Check(Desktop.WheelPost(false,false,500,400,100,400,600,1000,out message,out delta,out notches,out px,out py)
+            && message==Desktop.HorizontalWheelMessage && delta==120 && notches==1 && px==500 && py==400,"a flick left is one notch scrolling right at its start point");
+        Check(Desktop.WheelPost(false,false,100,400,500,400,600,1000,out message,out delta,out notches,out px,out py)
+            && message==Desktop.HorizontalWheelMessage && delta==-120 && notches==1 && px==100,"a flick right is one notch scrolling left");
+        Check(!Desktop.WheelPost(false,false,100,100,300,300,600,1000,out message,out delta,out notches,out px,out py),"a diagonal flick posts nothing");
+        Check(Desktop.WheelPost(true,true,0,0,0,0,600,1000,out message,out delta,out notches,out px,out py)
+            && message==Desktop.HorizontalWheelMessage && delta==120 && notches==1 && px==300 && py==780,"page right is one horizontal notch scrolling right at 50%, 78%");
+        Check(Desktop.WheelPost(true,false,0,0,0,0,600,1000,out message,out delta,out notches,out px,out py)
+            && message==Desktop.HorizontalWheelMessage && delta==-120 && notches==1 && px==300 && py==780,"page left scrolls left");
+        Check(Desktop.WheelIdleMs(12)>=2000+800+12*760 && Desktop.WheelIdleMs(1)>=2000+800+1260,
+            "iosctl waits as long as the receiver may take for the notches at the slow end of Bluetooth");
+        {long packed=Desktop.Pack(new Point(-1500,-200)).ToInt64();
+         Check((packed&0xFFFF)==0xFA24 && ((packed>>16)&0xFFFF)==0xFF38 && (short)(packed&0xFFFF)==-1500 && (short)((packed>>16)&0xFFFF)==-200,
+             "a point left of and above the primary monitor packs as signed 16-bit words, as GET_X_LPARAM and GET_Y_LPARAM read them");}
+        Check(McpServer.Instructions(true).Contains(McpServer.ForegroundFlick) && !McpServer.Instructions(false).Contains(McpServer.ForegroundFlick)
+            && McpServer.SwipeRule.Contains("1.1.0") && McpServer.ForegroundFlick.Contains("fast drag"),
+            "the instructions say a --foreground flick is the drag, and that wheel scrolling needs 1.1.0 and background input");
+        int asked=0;Func<bool> yes=()=>{asked++;return true;},no=()=>{asked++;return false;};
+        Check(Desktop.UseWheel(true,true,true,yes) && asked==1,"a plain straight flick in the background goes as wheel notches when the receiver takes them");
+        Check(!Desktop.UseWheel(true,true,true,no) && asked==2,"an older receiver gets the drag");
+        Check(!Desktop.UseWheel(false,true,true,yes) && !Desktop.UseWheel(true,false,true,yes) && !Desktop.UseWheel(true,true,false,yes) && asked==2,
+            "a flick with a duration, --foreground or a diagonal flick gets the drag without asking the receiver");
     }
     // The licence answer to wParam 5, built as the receiver builds it.
     static long Licence(int kind,int days,long reserved=0) { return (LicenseState.Tag<<32)|(reserved<<16)|((long)(uint)kind<<8)|(long)(uint)days; }
@@ -298,6 +371,7 @@ static class Tests {
         Check(Desktop.PersonTookPhone(300,2000) && !Desktop.PersonTookPhone(2500,2000) && !Desktop.PersonTookPhone(-1,2000),"input to the window after a batch began stops it, whatever the wait");
         {string held=Desktop.HeldMessage(4200,10000);
          Check(held.Contains("someone is using the phone") && held.Contains("used 4 s ago") && held.Contains("for 10 s") && held.Contains("about 6 s"),"a held-back agent is told how long to wait");}
+        WheelChecks();
         LicenseChecks();
         int released=0;
         Reject(()=>Desktop.WithRelease(()=>{},()=>{throw new Exception("body");},()=>released++),"gesture body failure");

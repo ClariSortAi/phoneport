@@ -370,6 +370,105 @@ sealed class Desktop : IDisposable {
     internal void Tap(double x,double y,bool right=false) {
         WithRelease(()=>Down(x,y,right),()=>Thread.Sleep(80),Release);
     }
+    // From 1.1.0 the receiver turns WM_MOUSEWHEEL and WM_MOUSEHWHEEL on its video window into
+    // HID wheel ticks and AC pan ticks (main.cpp), which scroll a list on the iPhone with Perform
+    // Touch Gestures on or off (seen on iOS 26; on iOS 27.2.1 seen with it off); a drag scrolls
+    // only when it is on. InputMessage with
+    // wParam 6 asks, with no input in it: such a receiver answers WheelReply, an older one 0.
+    internal const long WheelReply=0x50503057;
+    internal const uint WheelMessage=0x020A,HorizontalWheelMessage=0x020E;
+    internal const int Notch=120;
+    internal const int NotchGapMs=120;
+    bool? takesWheel;
+    bool TakesWheel() {
+        if(takesWheel.HasValue)return takesWheel.Value;
+        IntPtr result;
+        if(SendMessageTimeout(video,InputMessage,new IntPtr(6),IntPtr.Zero,0x22,1000,out result)==IntPtr.Zero) {
+            int code=Marshal.GetLastWin32Error();
+            if(code!=0)throw new Win32Exception(code,"PhonePort did not answer; no input was sent");
+            takesWheel=false;
+        } else takesWheel=result.ToInt64()==WheelReply;
+        return takesWheel.Value;
+    }
+    // Pure rule, covered by the self-test: wheel notches only for the plain form (a flick with
+    // four arguments, or page), background input, a straight flick and a receiver that takes
+    // them. capable is asked last, so the receiver is not asked in any other case.
+    internal static bool UseWheel(bool plainForm,bool background,bool straight,Func<bool> capable) {
+        return plainForm && background && straight && capable();
+    }
+    // Pure arithmetic, covered by the self-test. A mostly vertical flick (|dy| >= 2|dx|) is
+    // vertical notches, one per 6.5% of the picture's height, 1 to 12; a finger moving up
+    // scrolls down (negative delta). A mostly horizontal one (|dx| >= 2|dy|) is one horizontal
+    // notch; a finger moving left scrolls right (positive delta). False for anything else and
+    // for a flick with no length: those go as the drag.
+    internal static bool WheelPlan(double x1,double y1,double x2,double y2,int height,out uint message,out int delta,out int notches) {
+        message=0;delta=0;notches=0;
+        double dx=x2-x1,dy=y2-y1;
+        if(height<1 || (dx==0 && dy==0))return false;
+        if(Math.Abs(dy)>=2*Math.Abs(dx)) {
+            message=WheelMessage;
+            notches=(int)Math.Max(1,Math.Min(12,Math.Round(Math.Abs(dy)/(height*.065),MidpointRounding.AwayFromZero)));
+            delta=dy<0?-Notch:Notch;
+            return true;
+        }
+        if(Math.Abs(dx)>=2*Math.Abs(dy)) {
+            message=HorizontalWheelMessage;notches=1;
+            delta=dx<0?Notch:-Notch;
+            return true;
+        }
+        return false;
+    }
+    // page right shows the Home Screen page to the right, as a finger moving left does.
+    internal static int PageDelta(bool right) { return right?Notch:-Notch; }
+    // Pure, covered by the self-test: what Flick (page false) and Page (page true) post, in phone
+    // pixels. A page is one horizontal notch at 50% width, 78% height; a flick is WheelPlan at its
+    // START point. False when a flick is not straight: then it goes as the drag.
+    internal static bool WheelPost(bool page,bool right,double x1,double y1,double x2,double y2,int width,int height,
+        out uint message,out int delta,out int notches,out double x,out double y) {
+        if(page) { message=HorizontalWheelMessage;delta=PageDelta(right);notches=1;x=width*.5;y=height*.78;return true; }
+        x=x1;y=y1;
+        return WheelPlan(x1,y1,x2,y2,height,out message,out delta,out notches);
+    }
+    // How long to wait for the receiver to finish posted notches: its slow-link budget
+    // (control_queue.h NotchMs and kScrollSettleMs: a vertical notch up to 760 ms, a horizontal
+    // one, always alone, up to 1260 ms, one settle up to 800 ms) plus 2 s.
+    internal static int WheelIdleMs(int notches) { return 3300+notches*800; }
+    // The signed delta in the high word, as Windows puts it in a wheel message's wParam.
+    internal static IntPtr WheelParam(int delta) { return new IntPtr(((long)(delta&0xFFFF))<<16); }
+    // One notch per message, NotchGapMs apart, at a phone point given in SCREEN coordinates as
+    // a real wheel message carries it. A person at the PC still stops the rest.
+    void Wheel(uint message,int delta,int notches,double x,double y) {
+        for(int i=0;i<notches;i++) {
+            if(i>0)Thread.Sleep(NotchGapMs);
+            Guard(true,false);
+            Point screen=Map(rectangle,width,height,x,y);
+            if(!ClientToScreen(video,ref screen))
+                throw new InvalidOperationException("Could not place the scroll point on the screen; "+(i==0?"no input was sent":"input stopped without replay"));
+            Post(message,WheelParam(delta),Pack(screen));
+        }
+    }
+    // A flick: wheel notches at the start point when UseWheel allows it, else the fast drag it
+    // always was. Returns the notch count, 0 when it went as the drag.
+    internal int Flick(double x1,double y1,double x2,double y2,bool plainForm,int duration,int dwell) {
+        uint message;int delta,notches;double x,y;
+        bool straight=WheelPost(false,false,x1,y1,x2,y2,width,height,out message,out delta,out notches,out x,out y);
+        if(!UseWheel(plainForm,background,straight,TakesWheel)) { Swipe(x1,y1,x2,y2,duration,dwell,true);return 0; }
+        Map(rectangle,width,height,x2,y2); // the end point must be on the picture, as for a drag
+        Wheel(message,delta,notches,x,y);
+        return notches;
+    }
+    // page left|right: one horizontal notch at 50% width, 78% height when the receiver takes
+    // it, else the drag it always was. Returns the notch count, 0 when it went as the drag.
+    internal int Page(bool right,int dwell) {
+        if(!UseWheel(true,background,true,TakesWheel)) {
+            Swipe(width*(right?.88:.12),height*.78,width*(right?.12:.88),height*.78,180,dwell,true);
+            return 0;
+        }
+        uint message;int delta,notches;double x,y;
+        WheelPost(true,right,0,0,0,0,width,height,out message,out delta,out notches,out x,out y);
+        Wheel(message,delta,notches,x,y);
+        return notches;
+    }
     internal void Swipe(double x1,double y1,double x2,double y2,int duration,int dwell,bool linear) {
         // Validate the destination before the first press.
         Map(rectangle,width,height,x2,y2);

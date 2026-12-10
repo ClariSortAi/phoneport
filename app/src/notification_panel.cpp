@@ -26,6 +26,9 @@ constexpr wchar_t kMissingText[] = L"PhonePort could not read the text of this n
 constexpr wchar_t kShortenedText[] = L"The iPhone sent only the start of this message.";
 constexpr wchar_t kRemovedText[] = L"Cleared on the iPhone";
 constexpr wchar_t kEarlier[] = L"earlier";
+constexpr wchar_t kCopyText[] = L"Copy text";
+constexpr COLORREF kSelected = RGB(0x30, 0x30, 0x30);  // the notification the person clicked
+constexpr UINT kMenuOpen = 1, kMenuCopy = 2;
 
 void WipeWide(std::wstring& s) {
     if (s.capacity()) {
@@ -143,6 +146,8 @@ struct Item {
     uint64_t order = 0;  // the notification's first seq: a changed or cleared one keeps its place
     uint64_t seq = 0;    // the change it shows: another seq means the text changed
     bool removed = false;
+    bool earlier = false;  // it was on the phone before the reader started
+    std::string when;      // the phone's own date and time, digits that sort as text; may be empty
     std::wstring app, time, title, subtitle, message;
     const wchar_t* note = nullptr;  // PhonePort's own words about the text, if any
     bool noteWarn = false;
@@ -158,6 +163,8 @@ struct Item {
     void Wipe() {
         blocks.clear();
         measuredWidth = -1;
+        std::fill(when.begin(), when.end(), '\0');
+        when.clear();
         WipeWide(app);
         WipeWide(time);
         WipeWide(title);
@@ -166,12 +173,27 @@ struct Item {
     }
 };
 
+// Newest first by the phone's own time, so the list reads as a timeline whatever order the phone
+// sent it in (it replays the ones it already holds app by app). One without a time goes by
+// arrival: above the dated ones when it arrived while PhonePort watched, below them otherwise.
+bool ShownBefore(const Item& a, const Item& b) {
+    static const std::string kNewest = "~", kOldest;
+    const std::string& ka = a.when.empty() ? (a.earlier ? kOldest : kNewest) : a.when;
+    const std::string& kb = b.when.empty() ? (b.earlier ? kOldest : kNewest) : b.when;
+    if (ka != kb) {
+        return ka > kb;
+    }
+    return a.order > b.order;
+}
+
 }  // namespace
 
 struct NotificationPanel::Impl {
     HWND window = nullptr;
     HWND closeButton = nullptr;
     int closeCommand = 0;
+    int openCommand = 0;
+    uint64_t selected = 0;  // the `order` of the clicked notification; 0 = none
     HFONT text = nullptr, bold = nullptr, title = nullptr, icons = nullptr;
     uint32_t fontsVersion = 1;  // a font change invalidates every measured notification
     std::vector<std::unique_ptr<Item>> items;  // newest first; heap items, so blocks may point into them
@@ -394,6 +416,12 @@ struct NotificationPanel::Impl {
             if (top + item->height < 0) {
                 continue;
             }
+            if (selected && item->order == selected) {
+                HBRUSH chosen = CreateSolidBrush(kSelected);
+                const RECT whole{1, top, client.right, top + item->height};
+                FillRect(dc, &whole, chosen);
+                DeleteObject(chosen);
+            }
             const RECT rule{margin, top, client.right - margin, top + 1};
             if (rule.top >= 0) {
                 FillRect(dc, &rule, line);
@@ -408,6 +436,102 @@ struct NotificationPanel::Impl {
         DeleteObject(bitmap);
         DeleteDC(dc);
         EndPaint(window, &paint);
+    }
+
+    // The live notification under a point of the panel, or null.
+    Item* ItemAt(int y) const {
+        for (const auto& item : items) {
+            const int top = item->top - scrollY;
+            if (y >= top && y < top + item->height) {
+                return item->removed ? nullptr : item.get();
+            }
+        }
+        return nullptr;
+    }
+
+    Item* Selected() const {
+        for (const auto& item : items) {
+            if (selected && item->order == selected && !item->removed) {
+                return item.get();
+            }
+        }
+        return nullptr;
+    }
+
+    // The person asked for it: the clicked notification's words go to the clipboard, nowhere else.
+    void CopySelected() {
+        const Item* item = Selected();
+        if (!item || !OpenClipboard(window)) {
+            return;
+        }
+        // Reserved up front: a buffer that grows leaves the text it held behind, unwiped.
+        std::wstring words;
+        words.reserve(item->app.size() + item->title.size() + item->subtitle.size() + item->message.size() + 8);
+        words = item->app;
+        for (const std::wstring* part : {&item->title, &item->subtitle, &item->message}) {
+            if (!part->empty()) {
+                words.append(L"\r\n").append(*part);
+            }
+        }
+        EmptyClipboard();
+        const size_t bytes = (words.size() + 1) * sizeof(wchar_t);
+        if (HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+            if (void* target = GlobalLock(memory)) {
+                memcpy(target, words.c_str(), bytes);
+                GlobalUnlock(memory);
+                if (!SetClipboardData(CF_UNICODETEXT, memory)) {
+                    GlobalFree(memory);
+                }
+            } else {
+                GlobalFree(memory);
+            }
+        }
+        CloseClipboard();
+        WipeWide(words);
+    }
+
+    // A click or right-click on a notification selects it and offers what can be done with it.
+    void Clicked(int x, int y) {
+        Item* item = ItemAt(y);
+        const uint64_t next = item ? item->order : 0;
+        if (next != selected) {
+            selected = next;
+            InvalidateRect(window, nullptr, FALSE);
+        }
+        if (!item) {
+            return;
+        }
+        HMENU menu = CreatePopupMenu();
+        if (!menu) {
+            return;
+        }
+        std::wstring label;  // holds the app's name: wiped below, reserved so it never regrows
+        if (openCommand && !item->app.empty()) {
+            label.reserve(item->app.size() * 2 + 20);
+            label = L"Open ";
+            for (wchar_t ch : item->app) {
+                label.push_back(ch);
+                if (ch == L'&') {
+                    label.push_back(L'&');  // a lone & would underline the next letter
+                }
+            }
+            label.append(L" on the iPhone");
+            AppendMenuW(menu, MF_STRING, kMenuOpen, label.c_str());
+        }
+        AppendMenuW(menu, MF_STRING, kMenuCopy, kCopyText);
+        POINT at{x, y};
+        ClientToScreen(window, &at);
+        item = nullptr;  // the menu's modal loop runs timers: a Refresh there may free the Item
+        const UINT chosen = static_cast<UINT>(
+            TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, at.x, at.y, 0, window, nullptr));
+        DestroyMenu(menu);
+        WipeWide(label);
+        // Both choices look the notification up again by `selected`: it may have changed or gone.
+        if (chosen == kMenuCopy) {
+            CopySelected();
+        } else if (chosen == kMenuOpen) {
+            SendMessageW(GetParent(window), WM_COMMAND, MAKEWPARAM(openCommand, BN_CLICKED), 0);
+        }
     }
 
     static LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -453,6 +577,21 @@ struct NotificationPanel::Impl {
             self->ScrollTo(self->scrollY - MulDiv(delta, self->Dip(48), WHEEL_DELTA));
             return 0;
         }
+        case WM_LBUTTONUP:
+        case WM_RBUTTONUP:
+            self->Clicked(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            return 0;
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT && reinterpret_cast<HWND>(wParam) == window) {
+                POINT at{};
+                GetCursorPos(&at);
+                ScreenToClient(window, &at);
+                if (self->ItemAt(at.y)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+            }
+            break;
         case WM_DRAWITEM: {
             ui::ButtonLook look;
             look.kind = ui::ButtonKind::Subtle;
@@ -483,9 +622,10 @@ NotificationPanel::~NotificationPanel() {
     }
 }
 
-bool NotificationPanel::Create(HWND parent, HINSTANCE instance, int closeCommand) {
+bool NotificationPanel::Create(HWND parent, HINSTANCE instance, int closeCommand, int openCommand) {
     Impl& s = *impl_;
     s.closeCommand = closeCommand;
+    s.openCommand = openCommand;
     WNDCLASSEXW panel{sizeof(WNDCLASSEXW)};
     panel.lpfnWndProc = Impl::Proc;
     panel.hInstance = instance;
@@ -560,6 +700,12 @@ void NotificationPanel::Refresh(NotificationStore& store, const std::wstring& st
             item->order = order;
             item->seq = record.seq;
             item->removed = record.removed || record.event == notify::kEventRemoved;
+            item->earlier = (record.flags & notify::kFlagPreExisting) != 0;
+            item->when = record.phoneDate;
+            if (item->when.empty() && kept != before.end() && kept->second) {
+                item->when = kept->second->when;  // a cleared one keeps its place in the timeline
+                item->earlier = kept->second->earlier;
+            }
             if (!item->removed) {
                 WideInto(item->app, record.appName.empty() ? record.appId : record.appName);
                 TimeLabelInto(item->time, record);
@@ -595,7 +741,10 @@ void NotificationPanel::Refresh(NotificationStore& store, const std::wstring& st
     }
     before.clear();
     std::sort(s.items.begin(), s.items.end(),
-              [](const std::unique_ptr<Item>& a, const std::unique_ptr<Item>& b) { return a->order > b->order; });
+              [](const std::unique_ptr<Item>& a, const std::unique_ptr<Item>& b) { return ShownBefore(*a, *b); });
+    if (s.selected && !s.Selected()) {
+        s.selected = 0;  // the clicked notification was cleared or has left the store
+    }
 
     WipeWide(s.status);
     s.status = status;
@@ -606,8 +755,14 @@ void NotificationPanel::Refresh(NotificationStore& store, const std::wstring& st
     s.Relayout();
 }
 
+std::wstring NotificationPanel::SelectedApp() const {
+    const Item* item = impl_->Selected();
+    return item ? item->app : std::wstring();
+}
+
 void NotificationPanel::Clear() {
     Impl& s = *impl_;
+    s.selected = 0;
     s.WipeAll();
     s.scrollY = 0;
     s.contentHeight = 0;

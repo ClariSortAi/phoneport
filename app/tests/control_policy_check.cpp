@@ -74,9 +74,75 @@ int main(){
     queue.Focus(true);queue.Push(paste,3000);check(queue.Pop(3000+30001).has_value());
     check(queue.Pop(3000+kTextLimit*kTextMsPerStroke).has_value());
     check(!queue.Pop(3000+kTextLimit*kTextMsPerStroke+1) && queue.LastFailure()==ControlQueue::Failure::Expired);
+    // Notches of the same scroll at the same point join the last queued action.
     queue.Focus(true);for(int i=0;i<4;++i)check(queue.Push({ControlKind::ScrollDown,10,20},4000+i));
-    check(queue.Size()==2); // extra wheel steps are dropped, not left to expire
-    check(queue.Push({ControlKind::ScrollUp,10,20},4010) && queue.Size()==2); // total scroll steps capped at 2
+    check(queue.Size()==1 && queue.DroppedScrolls()==0);
+    check(queue.Push({ControlKind::ScrollUp,10,20},4010) && queue.Size()==2); // another direction is a second action
+    {const size_t drops=queue.DroppedScrolls();
+     check(queue.Push({ControlKind::ScrollDown,10,20},4011) && queue.Size()==2 && queue.DroppedScrolls()==drops+1); // a third waiting action: dropped and counted
+     check(queue.Push({ControlKind::ScrollUp,10,20},4012) && queue.Size()==2 && queue.DroppedScrolls()==drops+1);} // the same as the last joins it
+    {const auto down=queue.Pop(4013);check(down && down->kind==ControlKind::ScrollDown && down->notches==4);
+     const auto up=queue.Pop(4013);check(up && up->kind==ControlKind::ScrollUp && up->notches==2);}
+    queue.Focus(true);check(queue.Push({ControlKind::ScrollDown,10,20},4020) && queue.Push({ControlKind::ScrollDown,11,20},4021) && queue.Size()==2); // another point: its own action
+    check(MaxNotches(ControlKind::ScrollUp)==6 && MaxNotches(ControlKind::ScrollDown)==6 && MaxNotches(ControlKind::ScrollRight)==2 && MaxNotches(ControlKind::Click)==0);
+    {ControlAction one{ControlKind::ScrollDown};check(one.notches==1);}
+    // Horizontal notches share the same cap, in any mix with vertical ones; two join per action.
+    queue.Focus(true);for(int i=0;i<5;++i)check(queue.Push({ControlKind::ScrollRight,10,20},4100+i));
+    check(queue.Size()==2);
+    {const auto a=queue.Pop(4105);const auto b=queue.Pop(4105);check(a && b && a->notches==2 && b->notches==2);} // the fifth was dropped
+    check(queue.Push({ControlKind::ScrollDown,10,20},4110) && queue.Push({ControlKind::ScrollLeft,10,20},4111) && queue.Size()==2);
+    // A 12-notch iosctl flick, one notch posted every 120 ms, reaches the phone whole while a
+    // worker sends each popped action notch by notch, at 250 ms a notch and at the slow end of
+    // BLE (NotchMs, 760 ms). No action passes its deadline before its last notch is sent.
+    for(const uint64_t perNotch : {uint64_t(250),NotchMs(ControlKind::ScrollDown)}){
+        queue.Focus(true);int ticks=0,pushed=0;uint64_t busyUntil=0;bool valid=true;
+        for(uint64_t t=10000;t<40000 && (pushed<12 || queue.Size() || t<busyUntil);t+=10){
+            if(pushed<12 && t>=10000+uint64_t(pushed)*120){check(queue.Push({ControlKind::ScrollDown,10,20},t));++pushed;}
+            if(t>=busyUntil && queue.Size()){
+                const auto a=queue.Pop(t);if(!a){valid=false;break;}
+                busyUntil=t+(t==10000?kScrollSettleMs:0)+perNotch*uint64_t(a->notches);
+                valid=valid && queue.Valid(*a,busyUntil);ticks+=a->notches*TicksFor(a->kind).count;
+            }
+        }
+        check(valid && ticks==12*kWheelTicksPerNotch && queue.Armed());
+    }
+    // Horizontal notches at the slow end, the first after a long pointer jump (800 ms settle):
+    // the third notch is still inside its deadline when its last pan tick goes.
+    {queue.Focus(true);const uint64_t pan=NotchMs(ControlKind::ScrollRight);
+     check(queue.Push({ControlKind::ScrollRight,10,20},20000));const auto firstPan=queue.Pop(20000);
+     check(queue.Push({ControlKind::ScrollRight,10,20},20100) && queue.Push({ControlKind::ScrollRight,10,20},20200) && queue.Size()==1);
+     const uint64_t firstDone=20000+kScrollSettleMs+pan;check(firstPan && queue.Valid(*firstPan,firstDone));
+     const auto rest=queue.Pop(firstDone);check(rest && rest->notches==2 && queue.Valid(*rest,firstDone+2*pan));}
+    // Input queued behind a long scroll gets room for it, so a click after a wheel spin does not expire.
+    {queue.Focus(true);for(int i=0;i<6;++i)queue.Push({ControlKind::ScrollDown,10,20},30000);
+     check(queue.Push({ControlKind::Click,5,5},30001));
+     const auto spin=queue.Pop(30002);check(spin && spin->notches==6);
+     const uint64_t spinDone=30002+ScrollMs(*spin);
+     const auto after=queue.Pop(spinDone);check(after && after->kind==ControlKind::Click && queue.Valid(*after,spinDone+500));}
+    check(WheelKind(true,1)==ControlKind::ScrollUp && WheelKind(true,-2)==ControlKind::ScrollDown &&
+          WheelKind(false,1)==ControlKind::ScrollRight && WheelKind(false,-1)==ControlKind::ScrollLeft); // positive Windows delta: up, right
+    // Queued text is zeroed as it goes; the helpers keep the text right.
+    {std::string s="abcdef";EraseFrontWiped(s,2);check(s=="cdef");EraseFrontWiped(s,9);check(s.empty());
+     std::string grow="ab";grow.shrink_to_fit();AppendWiped(grow,std::string(40,'c'));check(grow=="ab"+std::string(40,'c'));
+     AppendWiped(grow,"d");check(grow.back()=='d' && grow.size()==43);
+     const size_t capacity=grow.capacity();WipeQueuedText(grow);check(grow.empty() && grow.capacity()==capacity);
+     check(TextChars("caf\xC3\xA9")==4 && TextStrokes("caf\xC3\xA9")==5 && TextChars("")==0);}
+    queue.Focus(true);check(queue.Push({ControlKind::ScrollLeft,10,20},4200) && queue.Push({ControlKind::ScrollUp,10,20},4201));
+    check(queue.Push({ControlKind::Click,1,1},4202) && queue.Size()==3); // other input still queues
+    {const auto left=queue.Pop(4203);check(left && left->kind==ControlKind::ScrollLeft && left->x==10 && left->y==20);}
+    {const auto up=queue.Pop(4203);check(up && up->kind==ControlKind::ScrollUp);}
+    check(queue.Pop(4203)->kind==ControlKind::Click);
+    for(const auto kind : {ControlKind::ScrollUp,ControlKind::ScrollDown,ControlKind::ScrollLeft,ControlKind::ScrollRight})check(IsScroll(kind));
+    for(const auto kind : {ControlKind::Point,ControlKind::Click,ControlKind::Down,ControlKind::Up,ControlKind::Text,ControlKind::Key,ControlKind::Home,ControlKind::Secondary})
+        check(!IsScroll(kind) && TicksFor(kind).count==0 && TicksFor(kind).wheel==0 && TicksFor(kind).pan==0);
+    // Ticks per notch. PC wheel up (ScrollUp) is wheel byte -1, three ticks; horizontal is eight pan
+    // ticks, right and left opposite, with no wheel.
+    {const auto t=TicksFor(ControlKind::ScrollUp);check(t.wheel==-1 && t.pan==0 && t.count==3);}
+    {const auto t=TicksFor(ControlKind::ScrollDown);check(t.wheel==1 && t.pan==0 && t.count==3);}
+    {const auto t=TicksFor(ControlKind::ScrollRight);check(t.wheel==0 && t.pan==kPanRightSign && t.count==8);}
+    {const auto t=TicksFor(ControlKind::ScrollLeft);check(t.wheel==0 && t.pan==-kPanRightSign && t.count==8);}
+    check(kPanRightSign==1 || kPanRightSign==-1);
+    check(kWheelTicksPerNotch==3 && kPanTicksPerNotch==8);
     const auto normalized=TypableText(L"first\r\nsecond\tline\rthird");check(normalized.Ok()&&normalized.text=="first\nsecond\tline\nthird");
     check(TypableText(L"caf\u00e9").text=="caf\xC3\xA9");                     // UTF-8 on the queue
     check(TypableText(L"\u201Cquoted\u201D \u2014 it\u2019s \u2013 fine\u2026").Ok()); // typographic quotes and dashes never refuse a paste
@@ -393,8 +459,13 @@ int main(){
     check(std::string(IgnoredText(IgnoredReason::NotFocused))=="not focused" && std::string(IgnoredText(IgnoredReason::NoMirror))=="no mirror" &&
           std::string(IgnoredText(IgnoredReason::MirrorPaused))=="mirror paused" && std::string(IgnoredText(IgnoredReason::WaitingForPicture))=="waiting for picture" &&
           std::string(IgnoredText(IgnoredReason::BluetoothNotReady))=="Bluetooth not ready" && *IgnoredText(IgnoredReason::Stopped)!='\0');
-    for(const auto kind : {ControlKind::Down,ControlKind::Secondary,ControlKind::Key,ControlKind::Text,ControlKind::Home})check(LogsIgnored(kind));
-    for(const auto kind : {ControlKind::Point,ControlKind::Up,ControlKind::Click,ControlKind::ScrollUp,ControlKind::ScrollDown})check(!LogsIgnored(kind));
+    for(const auto kind : {ControlKind::Down,ControlKind::Secondary,ControlKind::Key,ControlKind::Text,ControlKind::Home,
+                           ControlKind::ScrollUp,ControlKind::ScrollDown,ControlKind::ScrollLeft,ControlKind::ScrollRight})check(LogsIgnored(kind));
+    for(const auto kind : {ControlKind::Point,ControlKind::Up,ControlKind::Click})check(!LogsIgnored(kind));
+    {IgnoredLog wheelNotes;                                                               // a flick of notches: one line a second
+     check(wheelNotes.ShouldLog(ControlKind::ScrollDown,IgnoredReason::BluetoothNotReady,100));
+     check(!wheelNotes.ShouldLog(ControlKind::ScrollDown,IgnoredReason::BluetoothNotReady,220) && !wheelNotes.ShouldLog(ControlKind::ScrollUp,IgnoredReason::BluetoothNotReady,1099));
+     check(wheelNotes.ShouldLog(ControlKind::ScrollDown,IgnoredReason::BluetoothNotReady,1100));}
     IgnoredLog notes;
     const auto notFocused=IgnoredReason::NotFocused,noMirror=IgnoredReason::NoMirror;
     check(!notes.ShouldLog(ControlKind::Point,notFocused,100) && !notes.ShouldLog(ControlKind::Up,notFocused,100)); // moves and releases: never

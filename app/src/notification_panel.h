@@ -1,5 +1,6 @@
 // The notification panel: a list beside the picture that shows every notification the store
-// holds, in full, newest first. It shares the side column with the setup guide (main.cpp decides
+// holds, in full, newest first by the phone's own time. A click on one selects it and offers to
+// open its app on the iPhone or to copy its text. It shares the side column with the setup guide (main.cpp decides
 // which of the two shows). It reads the store only when asked to refresh, keeps only the text it
 // draws, and wipes that text when cleared. Nothing it shows is ever logged.
 #pragma once
@@ -19,11 +20,16 @@ public:
     NotificationPanel& operator=(const NotificationPanel&) = delete;
 
     // `closeCommand`: the WM_COMMAND id sent to the parent when the person closes the panel.
-    bool Create(HWND parent, HINSTANCE instance, int closeCommand);
+    // `openCommand`: the id sent when the person asks to open the clicked notification's app on
+    // the phone; the parent then reads SelectedApp(). 0 leaves that menu item out.
+    bool Create(HWND parent, HINSTANCE instance, int closeCommand, int openCommand = 0);
     HWND Window() const;
     // Fonts stay owned by the caller and must outlive the panel or be replaced first.
     void SetFonts(HFONT text, HFONT bold, HFONT title, HFONT icons);
-    // Reads every record the store holds (removed ones included) and lays them out, newest first.
+    // The app name of the clicked notification as the panel shows it, or empty.
+    std::wstring SelectedApp() const;
+    // Reads every record the store holds (removed ones included) and lays them out, newest first
+    // by the phone's time.
     // A notification unchanged since the last call keeps its text and measured layout; only new
     // and changed ones are converted and measured. `status` is the header's state sentence;
     // `warn` draws it in the warning colour.

@@ -6,7 +6,7 @@ For a bug, include the executable version, Windows version, Bluetooth adapter, i
 
 If PhonePort closed by itself, it saved a crash report in `%LOCALAPPDATA%\AirWindows\crashes` (a Microsoft Store install: the `crashes` folder that Receiver > Open log folder opens). Attach the newest `.dmp` file from that folder if you are comfortable sharing it. A report holds the program's thread stacks, which can include the receiver name, network addresses and text typed shortly before the failure. Unlike a log excerpt, it cannot be edited first.
 
-For input changes, test a click, text entry, a list drag, focus loss and reconnect. Report which checks used a real phone and which ran in software. A successful HID notification is not evidence that the intended control changed. Do not replay an uncertain action automatically.
+For input changes, test a click, text entry, a wheel scroll, a held drag on a slider, focus loss and reconnect. Report which checks used a real phone and which ran in software. A successful HID notification is not evidence that the intended control changed. Do not replay an uncertain action automatically.
 
 Run `./scripts/check.ps1`, `python -m pytest app/tests/test_frames.py`, and `python scripts/check-repository.py` before submitting a pull request. For changes to the application or backend, build `AirWindowsNative` (it writes `PhonePort.exe`), `FrameServerCheck` and `MdnsRefreshCheck`, then run the two checks. CI repeats all of this on Windows.
 

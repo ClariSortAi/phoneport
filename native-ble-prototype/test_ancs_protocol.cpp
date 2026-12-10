@@ -1004,27 +1004,34 @@ void TestReaderBackoff() {
 void TestFetchQueue() {
     ancs::FetchQueue q;
     ancs::FetchJob job;
-    for (uint32_t uid = 1; uid <= 70; ++uid) q.Add(ancs::NotificationEvent{0, ancs::kFlagPreExisting, 4, 1, uid});
-    CHECK(q.PreexistingQueued() == 50 && q.SkippedPreexisting() == 20);
-    q.Add(ancs::NotificationEvent{0, 0, 4, 1, 100});
-    q.Add(ancs::NotificationEvent{1, 0, 4, 2, 100});  // same uid: updated in place
+    {
+        // The 68 an iPhone 11 replayed on 2026-12-10 all fit (the old cap of 50 skipped 17).
+        ancs::FetchQueue seen;
+        for (uint32_t uid = 1; uid <= 68; ++uid) seen.Add(ancs::NotificationEvent{0, ancs::kFlagPreExisting, 4, 1, uid});
+        CHECK(seen.PreexistingQueued() == 68 && seen.SkippedPreexisting() == 0);
+    }
+    CHECK(ancs::FetchQueue::kMaxPreexisting == 200);
+    for (uint32_t uid = 1; uid <= 220; ++uid) q.Add(ancs::NotificationEvent{0, ancs::kFlagPreExisting, 4, 1, uid});
+    CHECK(q.PreexistingQueued() == 200 && q.SkippedPreexisting() == 20);
+    q.Add(ancs::NotificationEvent{0, 0, 4, 1, 1000});
+    q.Add(ancs::NotificationEvent{1, 0, 4, 2, 1000});  // same uid: updated in place
     CHECK(q.NewQueued() == 1);
     CHECK(q.AddApp("com.a") && !q.AddApp("com.a"));
     CHECK(!q.Next(0, true, false, job));    // input busy
     CHECK(!q.Next(0, false, true, job));    // a request is outstanding
     CHECK(q.Next(0, false, false, job) && job.kind == ancs::RequestKind::App && job.appId == "com.a");
     CHECK(!q.Next(99, false, false, job));  // at most one request per 100 ms
-    CHECK(q.Next(100, false, false, job) && job.kind == ancs::RequestKind::Notification && job.event.uid == 100 &&
+    CHECK(q.Next(100, false, false, job) && job.kind == ancs::RequestKind::Notification && job.event.uid == 1000 &&
           job.event.eventId == 1 && job.event.categoryCount == 2);
     q.Remove(21);
-    CHECK(q.Next(200, false, false, job) && job.event.uid == 22);  // newest 50 kept, oldest first; 21 removed
+    CHECK(q.Next(200, false, false, job) && job.event.uid == 22);  // last 200 kept, oldest first; 21 removed
     // A pre-existing uid that changes now moves to the new events.
     q.Add(ancs::NotificationEvent{1, 0, 4, 1, 60});
     CHECK(q.Next(300, false, false, job) && job.event.uid == 60);
     CHECK(q.Next(400, false, false, job) && job.event.uid == 23);
     size_t rest = 0;
     for (uint64_t t = 500; q.Next(t, false, false, job); t += 100) ++rest;
-    CHECK(rest == 46 && q.Empty());
+    CHECK(rest == 196 && q.Empty());
     // New events are bounded too.
     for (uint32_t uid = 1; uid <= 250; ++uid) q.Add(ancs::NotificationEvent{0, 0, 4, 1, uid});
     CHECK(q.NewQueued() == ancs::FetchQueue::kMaxNew && q.DroppedNew() == 50);
@@ -1220,21 +1227,21 @@ void TestSessionMapping() {
 }
 
 void TestPreexistingFlood() {
-    NotificationStore store;
+    NotificationStore store(400);  // room for every record this test fetches
     ancs::AncsSession s(store);
     s.Begin();
     s.Resubscribe().Start(0);
     uint64_t now = 100;
-    // 70 pre-existing at once, then one new notification.
-    for (uint32_t uid = 1; uid <= 70; ++uid) Event(s, ancs::kEventAdded, ancs::kFlagPreExisting, 4, uid, now);
+    // 220 pre-existing at once, then one new notification.
+    for (uint32_t uid = 1; uid <= 220; ++uid) Event(s, ancs::kEventAdded, ancs::kFlagPreExisting, 4, uid, now);
     Event(s, ancs::kEventAdded, 0, 4, 500, now);
-    CHECK(!s.Resubscribe().Active() && s.Queue().PreexistingQueued() == 50 && s.Queue().SkippedPreexisting() == 20);
+    CHECK(!s.Resubscribe().Active() && s.Queue().PreexistingQueued() == 200 && s.Queue().SkippedPreexisting() == 20);
     // The new one first, then the pre-existing ones oldest first, one per 100 ms at most.
     std::vector<uint32_t> order;
     uint64_t lastRequest = 0;
     bool spaced = true;
     Fields f; f.app = "";  // no app id: no app-name requests in this test
-    for (uint64_t t = now; t < now + 20000; t += 10) {
+    for (uint64_t t = now; t < now + 40000; t += 10) {
         Bytes b;
         if (!s.NextRequest(t, false, b)) continue;
         uint32_t uid = static_cast<uint32_t>(b[1]) | static_cast<uint32_t>(b[2]) << 8 |
@@ -1245,14 +1252,14 @@ void TestPreexistingFlood() {
         CHECK(!s.NextRequest(t, false, b));  // one outstanding
         Feed(s, NotifReply(uid, f), t + 5);
     }
-    CHECK(spaced && order.size() == 51 && order[0] == 500 && order[1] == 21 && order.back() == 70);
-    NotificationPage p = store.Read(All(), now + 20000);
-    CHECK(p.records.size() == 51 && s.Counters().records == 51);
+    CHECK(spaced && order.size() == 201 && order[0] == 500 && order[1] == 21 && order.back() == 220);
+    NotificationPage p = store.Read(All(400), now + 40000);
+    CHECK(p.records.size() == 201 && s.Counters().records == 201);
     size_t pre = 0;
     for (const auto& r : p.records) if (r.flags & ancs::kFlagPreExisting) ++pre;
-    CHECK(pre == 50);
+    CHECK(pre == 200);
     NotificationQuery onlyNew; onlyNew.includePreexisting = false;
-    p = store.Read(onlyNew, now + 20000);
+    p = store.Read(onlyNew, now + 40000);
     CHECK(p.records.size() == 1 && p.records[0].uid == 500);
 }
 

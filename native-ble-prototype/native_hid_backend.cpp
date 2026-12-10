@@ -418,6 +418,23 @@ struct NativeHidBackend::Impl : std::enable_shared_from_this<Impl> {
         std::this_thread::sleep_for(std::chrono::milliseconds(12));
     }
 
+    // Wait at least minimumMs and until a hover jump's settle time has passed, waking early on a
+    // cancel, then check every send guard again. For input that is not an absolute button change.
+    void WaitForSettle(uint64_t minimumMs) {
+        uint64_t settle;
+        { std::lock_guard<std::mutex> serialized(sendMutex); settle = settleUntil; }
+        const auto now = GetTickCount64();
+        const uint64_t waited = std::max<uint64_t>(minimumMs, now < settle ? settle - now : 0);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(waited);
+        std::unique_lock<std::mutex> lock(stateMutex);
+        while (std::chrono::steady_clock::now() < until) {
+            if (cancel || (inputGuard && !inputGuard()) || GetTickCount64() > actionDeadline ||
+                peerStates.Suspended(bound) || peerStates.Protocol(bound) != 1) break;
+            cancelCv.wait_until(lock, std::min(until, std::chrono::steady_clock::now() + std::chrono::milliseconds(20)));
+        }
+        CheckSendGuardsLocked();
+    }
+
     void BeginAction(uint64_t durationMs = 2000) {
         std::lock_guard<std::mutex> lock(stateMutex);
         if (!enabled || closed || (inputGuard && !inputGuard()) || discovery.Failed(GetTickCount64()) || GetTickCount64() > enableDeadline)
@@ -792,21 +809,18 @@ void NativeHidBackend::Pointer(int x, int y, bool down, bool transition) {
         position[0]=down?1:0; impl_->Send("absolute",position);
     } catch (...) { Stop(); throw; }
 }
-void NativeHidBackend::Swipe(int x, int y, int endX, int endY) {
+void NativeHidBackend::Wheel(int x, int y, int wheel, int pan, int ticks) {
     impl_->BeginAction(3000);
     try {
-        if(x<0 || x>32767 || y<0 || y>32767 || endX<0 || endX>32767 || endY<0 || endY>32767)
-            throw std::invalid_argument("Swipe coordinates are 0..32767");
-        auto position=[](int a,int b,bool down){return Bytes{static_cast<uint8_t>(down?1:0),static_cast<uint8_t>(a),static_cast<uint8_t>(a>>8),static_cast<uint8_t>(b),static_cast<uint8_t>(b>>8)};};
-        impl_->Send("absolute",position(x,y,false));
-        std::this_thread::sleep_for(std::chrono::milliseconds(60));
-        impl_->Send("absolute",position(x,y,true));
-        std::this_thread::sleep_for(std::chrono::milliseconds(80));
-        for(int step=1;step<=8;++step) {
-            impl_->Send("absolute",position(x+(endX-x)*step/8,y+(endY-y)*step/8,true));
-            std::this_thread::sleep_for(std::chrono::milliseconds(16));
-        }
-        impl_->Send("absolute",position(endX,endY,false));
+        if(x<0 || x>32767 || y<0 || y>32767) throw std::invalid_argument("Wheel coordinates are 0..32767");
+        if(wheel<-1 || wheel>1 || pan<-1 || pan>1 || (wheel==0 && pan==0) || ticks<1 || ticks>16)
+            throw std::invalid_argument("Wheel ticks are -1..1, 1..16 of them");
+        // iOS scrolls what is under the pointer: hover there first and let a long jump settle.
+        impl_->Send("absolute",Bytes{0,static_cast<uint8_t>(x),static_cast<uint8_t>(x>>8),static_cast<uint8_t>(y),static_cast<uint8_t>(y>>8)});
+        impl_->WaitForSettle(60);
+        const Bytes tick{0,0,0,static_cast<uint8_t>(static_cast<int8_t>(wheel)),static_cast<uint8_t>(static_cast<int8_t>(pan))};
+        for(int i=0;i<ticks;++i) impl_->Send("mouse",tick);
+        impl_->Trace("wheel=" + std::to_string(wheel) + " pan=" + std::to_string(pan) + " ticks=" + std::to_string(ticks));
     } catch (...) { Stop(); throw; }
     Stop();
 }
@@ -845,9 +859,13 @@ void NativeHidBackend::Type(const std::string& text,bool releaseAll) {
     try {
         // Check every character before the first report, so text is never cut short by one
         // that cannot be typed.
+        // The text can be notification text (an app's name): its keystrokes are zeroed when this ends.
         std::vector<std::vector<keys::Stroke>> perChar;
+        struct StrokeWipe { std::vector<std::vector<keys::Stroke>>& p;
+            ~StrokeWipe() { for (auto& s : p) if (!s.empty()) SecureZeroMemory(s.data(), s.size() * sizeof(keys::Stroke)); } } strokeWipe{perChar};
         size_t totalStrokes = 0;
-        for (char32_t c : keys::DecodeUtf8(text)) {
+        for (size_t pos = 0; pos < text.size();) {
+            const char32_t c = keys::NextUtf8(text, pos);
             std::vector<keys::Stroke> cs;
             if (!keys::CharStrokes(c, cs)) throw std::invalid_argument(keys::RefusalMessage(c));
             totalStrokes += cs.size();

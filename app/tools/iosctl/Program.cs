@@ -301,6 +301,7 @@ static class Program {
                             Output(new{command=c.Name,permille=delta,changed=delta>=30,semantic_success="not_checked"});continue;
                     }
                     baseline=Vision.Sample(frame.Image);desktop.Prepare(frame);
+                    string sent=null;int notches=0; // flick and page: "wheel" with the notch count, or "drag"
                     switch(c.Name) {
                         case "tap":desktop.Tap(c.N(0),c.N(1));break;
                         case "go":var point=targets.Get(c.Args[0],frame);desktop.Tap(point[0],point[1]);break;
@@ -312,15 +313,24 @@ static class Program {
                         case "move":desktop.Move(c.N(0),c.N(1));break;
                         case "down":desktop.Down(c.N(0),c.N(1));break;
                         case "up":desktop.Up(c.N(0),c.N(1));break;
-                        case "swipe":case "flick":desktop.Swipe(c.N(0),c.N(1),c.N(2),c.N(3),c.Args.Length==5?(int)c.N(4):c.Name=="flick"?180:400,c.Name=="flick"?(hold<0?40:hold):40,c.Name=="flick");break; // a longer still press on a list row reads as a tap
+                        case "swipe":desktop.Swipe(c.N(0),c.N(1),c.N(2),c.N(3),c.Args.Length==5?(int)c.N(4):400,40,false);break;
+                        case "flick":
+                            // Four arguments may go as wheel notches; a duration asks for the fast drag.
+                            notches=desktop.Flick(c.N(0),c.N(1),c.N(2),c.N(3),c.Args.Length==4,c.Args.Length==5?(int)c.N(4):180,hold<0?40:hold); // a longer still press on a list row reads as a tap
+                            sent=notches>0?"wheel":"drag";
+                            if(notches>0)idleTimeout=Math.Max(idleTimeout,Desktop.WheelIdleMs(notches));break;
                         case "page":
-                            bool right=c.Args[0]=="right";desktop.Swipe(frame.Width*(right?.88:.12),frame.Height*.78,frame.Width*(right?.12:.88),frame.Height*.78,180,hold<0?300:hold,true);break; // Home Screen paging needs the dwell
+                            notches=desktop.Page(c.Args[0]=="right",hold<0?300:hold); // Home Screen paging by drag needs the dwell
+                            sent=notches>0?"wheel":"drag";
+                            if(notches>0)idleTimeout=Math.Max(idleTimeout,Desktop.WheelIdleMs(notches));break;
                         case "type":
                             idleTimeout=Math.Max(3500,PhoneKeys.StrokeEstimate(c.Args[0])*340+2000);
                             desktop.Type(c.Args[0]);break;
                         case "key":desktop.PressOrShortcut(Plan.Key(c.Args[0]));break;
                     }
-                    Output(new{command=c.Name,status="submitted",physical_result="verify_by_observation"});
+                    if(sent==null)Output(new{command=c.Name,status="submitted",physical_result="verify_by_observation"});
+                    else if(notches>0)Output(new{command=c.Name,status="submitted",sent=sent,notches=notches,physical_result="verify_by_observation"});
+                    else Output(new{command=c.Name,status="submitted",sent=sent,physical_result="verify_by_observation"});
                 }
                 if(c.Name!="down")Idle(pid,session,idleTimeout);
             }
@@ -371,7 +381,7 @@ static class Program {
                 return 0;
             }
             if(args.Length==0 || (args.Length==1 && args[0]=="--help")) {
-                Console.WriteLine("iosctl --pid PID [--targets FILE] [--foreground [--keep-focus]] \"commands\"\nRead README.md for input permissions and examples.\nInput goes to the PhonePort window in the background: the window need not be in front,\nand the PC's pointer and keyboard are not used. --foreground sends real mouse and keyboard\nevents instead, with PhonePort brought to the front.\nCommands: status, preflight, shot PATH [scale], crop PATH X Y W H [zoom],\ngrid [threshold], tap X Y, go NAME, home, type 'text', key NAME,\nswipe/flick X1 Y1 X2 Y2 [ms], page left|right, hold MS,\ndown X Y; move X Y; up X Y, wait MS, changed, settle [ms], targets.\nwake (first in a batch) moves the pointer without pressing so a still screen sends frames.\nsnapshot PATH [scale] saves a retained image for inspection only; run alone.\nQuotes preserve spaces and semicolons. No automatic retries.\n--doctor [--pid PID] diagnoses setup without input (exit 2: action needed).\n--list lists receiver processes; --self-test sends no input.\n--mcp [--pid PID] [--foreground [--keep-focus]] [--max-side N] serves the phone to an agent host as\nModel Context Protocol tools over standard input and output.\n--notifications [--pid PID] [--after C --instance I [--wait MS]] [--limit N] [--app S]\nprints the iPhone's notifications when PhonePort shares them (exit 2: off or not active).\nTake the cursor and instance for --after and --instance from the last result.\n--mcp --notifications also offers them to an agent host as the phoneport_notifications tool.");return 0;
+                Console.WriteLine("iosctl --pid PID [--targets FILE] [--foreground [--keep-focus]] \"commands\"\nRead README.md for input permissions and examples.\nInput goes to the PhonePort window in the background: the window need not be in front,\nand the PC's pointer and keyboard are not used. --foreground sends real mouse and keyboard\nevents instead, with PhonePort brought to the front.\nCommands: status, preflight, shot PATH [scale], crop PATH X Y W H [zoom],\ngrid [threshold], tap X Y, go NAME, home, type 'text', key NAME,\nswipe X1 Y1 X2 Y2 [ms] (press, drag, release),\nflick X1 Y1 X2 Y2 (scroll; with [ms], a fast drag), page left|right, hold MS,\ndown X Y; move X Y; up X Y, wait MS, changed, settle [ms], targets.\nwake (first in a batch) moves the pointer without pressing so a still screen sends frames.\nsnapshot PATH [scale] saves a retained image for inspection only; run alone.\nQuotes preserve spaces and semicolons. No automatic retries.\n--doctor [--pid PID] diagnoses setup without input (exit 2: action needed).\n--list lists receiver processes; --self-test sends no input.\n--mcp [--pid PID] [--foreground [--keep-focus]] [--max-side N] serves the phone to an agent host as\nModel Context Protocol tools over standard input and output.\n--notifications [--pid PID] [--after C --instance I [--wait MS]] [--limit N] [--app S]\nprints the iPhone's notifications when PhonePort shares them (exit 2: off or not active).\nTake the cursor and instance for --after and --instance from the last result.\n--mcp --notifications also offers them to an agent host as the phoneport_notifications tool.");return 0;
             }
             if(args.Length==1 && args[0]=="--list") {
                 foreach(string name in Receiver.ProcessNames)foreach(var p in Process.GetProcessesByName(name))using(p){

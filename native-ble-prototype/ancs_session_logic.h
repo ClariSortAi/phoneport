@@ -89,7 +89,9 @@ class ResubscribeSchedule {
 
 // ---- Fetch queue ----
 // App names first (records wait for them), then new events, then pre-existing events in arrival
-// order. Pre-existing events are capped at the newest 50 by arrival; older ones are skipped.
+// order. Pre-existing events are capped at the last 200 to arrive (the store's capacity); earlier
+// arrivals are skipped. The phone replays them grouped by app, not by time, so a lower cap dropped
+// recent ones: an iPhone 11 replayed 68 on 2026-12-10 and the old cap of 50 skipped 17.
 // One request outstanding, at most one request start per 100 ms, nothing while input is busy.
 struct FetchJob {
     RequestKind kind = RequestKind::None;
@@ -99,7 +101,7 @@ struct FetchJob {
 
 class FetchQueue {
  public:
-    static constexpr size_t kMaxPreexisting = 50, kMaxNew = 200, kMaxApps = 64;
+    static constexpr size_t kMaxPreexisting = 200, kMaxNew = 200, kMaxApps = 64;
     static constexpr uint64_t kMinSpacingMs = 100;
 
     void Clear() {

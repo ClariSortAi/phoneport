@@ -119,9 +119,9 @@ From 1.0.5, after the phone has been controlled for the first time, the status b
 
 Check Home: open an app, click **Home** in the PhonePort toolbar and verify the Home Screen appears. From 1.0.3 it sends Command+H and needs no setup on the phone. A receiver older than 1.0.3 sends Button 2 instead; for it, open **AssistiveTouch > Pointer Devices > Devices > your PC > Customize Additional Buttons** on the phone, click **Home** in PhonePort and assign the detected **Button 2** to **Home**.
 
-Right-click inside the phone picture sends Button 2. It goes Home only after that mapping, which is optional from 1.0.3 (right-click the picture instead of clicking Home while the phone waits for the button). Right-click in the bars or window chrome opens the PC menu. Use a left-button drag to scroll a list; release and verify movement. Use the Home button for Home; it does not depend on gesture timing.
+Right-click inside the phone picture sends Button 2. It goes Home only after that mapping, which is optional from 1.0.3 (right-click the picture instead of clicking Home while the phone waits for the button). Right-click in the bars or window chrome opens the PC menu. From 1.1.0, scroll with wheel ticks, not a drag. Run `iosctl --pid $receiverPid 'flick X1 Y1 X2 Y2'` with four arguments (start where the list is, end where a finger would stop; the result's `sent` should be `wheel`), or use the PC wheel over the picture, and verify movement. Wheel scrolling works with Perform Touch Gestures on or off (seen on iOS 26). A drag does not scroll a list. A short drag works. A long held drag or a slide-to-confirm depends on the iOS version: on iOS 26 the press holds when Perform Touch Gestures is off; on iOS 27 the iPhone releases a moving press after about 0.3 s with the switch on or off, so it stops partway. On iOS 26 a long press that opens a menu is not available; on iOS 27 it was not tried. Use the Home button for Home; it does not depend on gesture timing.
 
-**Checkpoint:** click, exact text, list drag, Home and return to PC all work on this phone.
+**Checkpoint:** click, exact text, list scroll, Home and return to PC all work on this phone.
 
 ## 7. Give the agent a current image
 
@@ -156,7 +156,8 @@ Use `iosctl` where your environment permits its desktop input, or your supported
 |---|---|
 | Click a harmless target | The expected screen opens |
 | Click Search and type `Bluetooth` | That exact text appears |
-| Drag a list and release | The list scrolls; dragging stops |
+| `flick` over a list (four arguments) | The list scrolls and stops |
+| Short `swipe` along a slider (about 60 px in a 500 px wide picture) | The slider moves and the press is released |
 | Click Home in the toolbar | The Home Screen appears |
 | Click a PC text field and type | Text goes to Windows |
 
@@ -164,7 +165,7 @@ Observe, act once, observe again. Allow roughly 600–700 ms initially; animatio
 
 Before typing, confirm the text field shows a cursor. With no field focused, iOS treats a hardware keyboard as a navigation keyboard: Space and Enter activate the focused control. Some iOS apps ignore typed digits; the iOS Calculator accepted taps on its keys but not digits typed on the keyboard.
 
-Text supports US ASCII, Enter, Backspace, Tab and arrows; from 1.0.3 also the accented letters and symbols the iPhone's U.S. keyboard types with Option (é, ñ, ü, ç, curly quotes, dashes, €), Ctrl as the phone's Command key, and Escape, Delete, Home, End, Page Up and Page Down. Emoji and other scripts are refused. Ctrl+V types up to 4,096 characters (1,024 before 1.0.3); test paste and wheel separately if needed. Some agent tools type through the clipboard.
+Text supports US ASCII, Enter, Backspace, Tab and arrows; from 1.0.3 also the accented letters and symbols the iPhone's U.S. keyboard types with Option (é, ñ, ü, ç, curly quotes, dashes, €), Ctrl as the phone's Command key, and Escape, Delete, Home, End, Page Up and Page Down. Emoji and other scripts are refused. Ctrl+V types up to 4,096 characters (1,024 before 1.0.3); test paste and the PC wheel separately if needed. Some agent tools type through the clipboard.
 
 Save a brief local handoff in `$workDir\.local`: PhonePort version, adapter, phone model/iOS version, desktop tool, and each test's result. Keep device identifiers and phone screenshots out of public issues and commits.
 
@@ -177,7 +178,7 @@ Do this step only when the user asks for it, and only after step 8 passed. Phone
 1. Tell the user what it does: PhonePort reads the notifications the iPhone shows, including sign-in codes and private messages, and keeps up to 200 for one hour in memory. It writes them to no log and no settings file, but if PhonePort crashes, its crash file can hold pieces of recent text. Any program under the user's Windows account can read them while sharing is on. Agents read the full text. An agent sends what it reads to its AI service.
 2. Ask the user to turn on Menu > Receiver > Show iPhone notifications. Do not turn it on for them.
 3. Ask the user to read the message PhonePort shows when they turn on Menu > Receiver > Let agents read notifications, and to choose Turn on. The switch is greyed out until Show iPhone notifications is on.
-4. Ask the user to tap Allow when the iPhone asks "Allow [PC name] to Receive Your iPhone Notifications?". An iPhone with no notifications looks the same as one that waits for Allow. If the iPhone refused, the user opens Settings > Bluetooth > the (i) beside the PC and turns on Share System Notifications, if the iPhone shows it. Some iOS versions are reported not to show it, and it has not been checked on the test phone.
+4. Ask the user to tap Allow when the iPhone asks "Allow <PC name> to Receive Your iPhone Notifications?" (seen on a freshly paired iOS 27.2.1 phone; an already paired phone does not ask again). An iPhone with no notifications looks the same as one that waits for Allow. If the iPhone refused, the user opens Settings > Bluetooth > the (i) beside the PC and turns on Share System Notifications, if the iPhone shows it. Some iOS versions are reported not to show it, and it has not been checked on the test phone.
 5. Register the server with the flag, or run the command: `claude mcp add phoneport -- iosctl --mcp --notifications`, or `iosctl --notifications --pid $receiverPid`. To wait for new notifications with the command, pass `--after`, `--instance` and `--wait` from the last result; `--after` needs `--instance`, and `--wait` needs `--after`.
 6. Read once. The state should be `active`. For any other state, follow the result's `next` and the [state table](app/NOTIFICATIONS.md#if-something-is-wrong).
 
@@ -222,6 +223,8 @@ An idle screen can exceed the normal one-second image limit. `iosctl --pid PID '
 | `Windows denied focus` from `iosctl` | Only with `--foreground` or `--keep-focus`, or an `iosctl` from before 1.0.2. Drop the option, or ask the user to click PhonePort. No press was sent |
 | `PhonePort is minimized` from `iosctl` | Ask the user to restore the PhonePort window; it can stay behind other windows. No press was sent |
 | `someone is using the phone` from `iosctl` | The user used the PhonePort window moments ago, or during your input. The refusal says how many seconds remain. Wait, look at the phone again, then continue. Ask the user only if it keeps happening. The user sets the wait under Receiver > Agent wait after my input; input is accepted at once when another window is in front |
+| A long drag or slide-to-confirm stops partway, or `swipe` acts like a tap | Look at the picture. On iOS 27 the iPhone releases a moving press after about 0.3 s, with Perform Touch Gestures on or off: long drags are not dependable on iOS 27 in this version. On iOS 26 the press holds only when Settings > Accessibility > Touch > AssistiveTouch > Perform Touch Gestures is off; with it on, every press is a touch about 0.12 s long. Do not repeat a failed slide-to-confirm. Tell the user and offer another way, such as a button in the app |
+| `flick` or `page` result has `sent` `drag` | The receiver is older than 1.1.0, or you passed a duration, `--foreground` or a diagonal flick. Update the receiver, or drop the option, and look at the phone again |
 | Clicks miss | Recalculate picture bounds, DPI scale and overlay positions |
 | Typing stops or goes elsewhere | Restore the intended field and video focus, then inspect before continuing |
 | Home opens the PC menu | Use the toolbar Home button; right-click Home needs the Button 2 mapping |

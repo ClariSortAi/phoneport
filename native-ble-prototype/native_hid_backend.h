@@ -50,7 +50,9 @@ public:
     void Tap(int x, int y);            // atomic absolute position, relative press/release
     void TapAbsolute(int x, int y);    // diagnostic: same-coordinate absolute buttons only
     void Pointer(int x, int y, bool down, bool transition); // focused GUI gesture; caller bounds hold and releases
-    void Swipe(int x, int y, int endX, int endY); // bounded absolute-button drag
+    // Hover at absolute x,y (no button), then `ticks` (1..16) relative reports, each with wheel
+    // (byte 3) and pan (byte 4) of -1, 0 or +1. Wheel -1 moves the content down, as a PC wheel up.
+    void Wheel(int x, int y, int wheel, int pan, int ticks);
     void HomeButton(int x=-1,int y=-1); // button2 at optional absolute XY (right-click); Home only if the user maps it
     void Click();
     void Type(const std::string& text, bool releaseAll=true); // UTF-8 the U.S. layout types (key_strokes.h), 1..80 keystrokes, bounded two seconds

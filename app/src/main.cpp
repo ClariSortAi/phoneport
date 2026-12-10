@@ -82,6 +82,7 @@ constexpr int kTrialHelpControl=41014;            // the unlock panel's support 
 constexpr int kNetworkHelpControl=41015;          // the idle screen network card's support link (network-public)
 constexpr int kGuideHelpFirst=41016;              // the setup guide's support links: + Guide::Help, through 41020
 constexpr int kNotifyPanelCloseControl=41021;     // the notification panel's close button
+constexpr int kNotifyPanelOpenControl=41022;      // "Open <app> on the iPhone" from a clicked notification
 constexpr int kPeerFirst=41100, kPeerLast=41131;  // phones in the phone button's menu and the setup guide
 constexpr int kDumpMenuCommand=41200;             // --selftest-menu: write the menu, as it would open now, to the log
 constexpr int kExpireCommand=41201;               // --selftest-license only: the simulated trial ends now
@@ -118,8 +119,11 @@ constexpr UINT WM_APP_NOTIFICATIONS = WM_APP + 24;
 // kIosctlPersonReply | agent wait in seconds << 32 | milliseconds since the person's last mouse or
 // keyboard input to PhonePort's windows (kIosctlNoPersonInput when there was none in this run).
 // 5 (from 1.0.5) asks about the Store license and sends nothing; iosctl_reply.h builds the answer.
+// 6 (from 1.1.0, lParam 0) asks, sending nothing, whether WM_MOUSEWHEEL and WM_MOUSEHWHEEL go to
+// the phone as HID wheel and pan ticks; the answer is kIosctlWheelReply (older receivers: 0).
 constexpr UINT WM_APP_IOSCTL_INPUT = WM_APP + 40;
 constexpr LRESULT kIosctlInputReply = 0x50503031;  // "PP01"
+constexpr LRESULT kIosctlWheelReply = 0x50503057;  // "PP0W"
 constexpr ULONGLONG kIosctlPersonReply = 0x5050000000000000ULL;
 constexpr ULONGLONG kIosctlNoPersonInput = 0xFFFFFFFFULL;
 // Receiver > Agent wait after my input, in seconds. 0 is off.
@@ -131,6 +135,15 @@ constexpr UINT_PTR kAdapterTimer = 8;          // starts the launch check once t
 // The notification panel reads the store at most once per kNotifyPanelSpacingMs: a burst of
 // store changes becomes one relayout when this timer fires. Not while the window is minimized.
 constexpr UINT_PTR kNotifyPanelTimer = 10;
+// Opening an app from a clicked notification: Home, Search, the app's name, Enter, each after the
+// phone has had time to show the step before.
+constexpr UINT_PTR kOpenAppTimer = 11;
+constexpr UINT kOpenAppSearchMs = 700, kOpenAppTypeMs = 900, kOpenAppEnterMs = 1100;
+// A step is not sent while the step before is still going out over Bluetooth (a long name on a
+// slow link): the timer polls until input is idle, then gives the phone kOpenAppSettleMs more.
+// When input is idle on time, as on the phone seen on 2026-12-10, nothing changes.
+constexpr UINT kOpenAppPollMs = 100, kOpenAppSettleMs = 400;
+constexpr int kOpenAppMaxPolls = 150;  // 15 s: then the sequence stops rather than press Enter blindly
 constexpr ULONGLONG kNotifyPanelSpacingMs = 250;
 constexpr UINT kAdapterDelayMs = 1500;
 constexpr ULONGLONG kNetworkPollMs = 3000;     // how often the network type is read again
@@ -255,7 +268,8 @@ struct App {
     std::wstring lastControlStatus;
     std::string controlPhoneOverride;
     bool controlDragging=false;
-    WheelSteps wheel;
+    // WM_MOUSEWHEEL and WM_MOUSEHWHEEL keep their own remainders; every reset clears both.
+    struct { WheelSteps vertical, horizontal; void Reset(){vertical.Reset();horizontal.Reset();} } wheel;
     wchar_t pendingSurrogate=0;  // the first half of a character WM_CHAR sends in two
 
     // Microsoft Store license. Only a packaged run (installed from MSIX) or a run with
@@ -326,6 +340,9 @@ struct App {
     bool notifyPanelOpen = false;
     ULONGLONG notifyPanelReadAt = 0;          // the last time the panel read the store
     bool notifyPanelDue = false;              // a store change waits for kNotifyPanelTimer or the restore
+    int openAppStep = 0;                      // 0 = idle; else the next step of opening an app on the phone
+    int openAppPolls = 0;                     // polls so far while that step waited for idle input
+    std::string openAppText;                  // the app's name as keystrokes, for that sequence
     bool sideWidened = false;                // the window grew for the side column and has not given it back
 
     // --selftest options
@@ -2987,13 +3004,109 @@ void OpenHelpLink(App& app, const wchar_t* step) {
     OpenShell(app, L"support page", HelpLink(step));
 }
 
+// The person chose "Open <app> on the iPhone" on a notification. The phone opens the app the way a
+// person with a keyboard would: Home, Search, its name, Enter. Nothing is sent unless the selected
+// iPhone is visibly mirroring, and a step is dropped when control has left the picture.
+std::wstring NormalizeNfc(const std::wstring& input);
+
+// The app's name is notification text: its copies are zeroed, not only freed.
+void WipeWideText(std::wstring& s) {
+    if (s.capacity()) {
+        s.resize(s.capacity());
+        SecureZeroMemory(&s[0], s.size() * sizeof(wchar_t));
+    }
+    s.clear();
+}
+
+void StopOpenApp(App& app) {
+    KillTimer(app.window, kOpenAppTimer);
+    app.openAppStep = 0;
+    app.openAppPolls = 0;
+    notify::WipeText(app.openAppText);
+}
+
+void StartOpenApp(App& app) {
+    StopOpenApp(app);
+    std::wstring name = app.notifyPanel.SelectedApp();
+    if (name.empty()) {
+        return;
+    }
+    std::wstring normalized = NormalizeNfc(name);
+    WipeWideText(name);
+    auto typed = TypableText(normalized);
+    WipeWideText(normalized);
+    if (typed.tooLong || !typed.Ok()) {
+        notify::WipeText(typed.text);
+        app.control.NotifyInputError("This app's name has characters PhonePort cannot type. Open it on the phone picture.");
+        return;
+    }
+    app.controlDragging = false;
+    if (GetCapture() == app.videoWindow) ReleaseCapture();
+    app.control.Invalidate();  // an explicit action replaces older queued input, as Home does
+    SetFocus(app.videoWindow);
+    app.control.Focus(true);
+    if (!app.control.State().focused) {
+        notify::WipeText(typed.text);
+        app.control.RejectInput("Opening an app is available while the selected iPhone is visibly mirroring.");
+        return;
+    }
+    LOGI("[NOTIFY] opening an app on the iPhone from the panel (name not logged)");
+    app.openAppText = std::move(typed.text);
+    app.control.Submit(ControlKind::Home);
+    app.openAppStep = 1;
+    SetTimer(app.window, kOpenAppTimer, kOpenAppSearchMs, nullptr);
+}
+
+void OnOpenAppTimer(App& app) {
+    KillTimer(app.window, kOpenAppTimer);
+    if (app.openAppStep == 0) {
+        return;
+    }
+    if (!app.control.State().focused) {
+        LOGI("[NOTIFY] opening an app stopped at step %d: control left the picture", app.openAppStep);
+        StopOpenApp(app);
+        return;
+    }
+    if (app.control.State().busy) {
+        if (++app.openAppPolls > kOpenAppMaxPolls) {
+            LOGI("[NOTIFY] opening an app stopped at step %d: input was still being sent after 15 s", app.openAppStep);
+            StopOpenApp(app);
+            return;
+        }
+        SetTimer(app.window, kOpenAppTimer, kOpenAppPollMs, nullptr);
+        return;
+    }
+    if (app.openAppPolls > 0) {
+        app.openAppPolls = 0;
+        SetTimer(app.window, kOpenAppTimer, kOpenAppSettleMs, nullptr);
+        return;
+    }
+    switch (app.openAppStep) {
+    case 1:
+        app.control.Submit(ControlKind::Key, 0, 0, keys::kSpace, keys::kCommand);  // Search
+        app.openAppStep = 2;
+        SetTimer(app.window, kOpenAppTimer, kOpenAppTypeMs, nullptr);
+        break;
+    case 2:
+        app.control.SubmitText(app.openAppText);
+        notify::WipeText(app.openAppText);  // the queue has its own copy
+        app.openAppStep = 3;
+        SetTimer(app.window, kOpenAppTimer, kOpenAppEnterMs, nullptr);
+        break;
+    default:
+        app.control.Submit(ControlKind::Key, 0, 0, keys::kEnter, 0);
+        StopOpenApp(app);
+        break;
+    }
+}
+
 void OnCommand(App& app, UINT id) {
     // Bluetooth control is not running while the Store license is inactive (or, for a
     // few seconds at launch, not yet known), so pairing, choosing and Home wait.
     // The guide's Pair button arrives here too. Every other run has it from launch.
     const bool bluetooth = id == static_cast<UINT>(kPairControl) || id == static_cast<UINT>(kPeerControl) ||
                            id == static_cast<UINT>(kBindControl) || id == static_cast<UINT>(kDisconnectControl) ||
-                           id == static_cast<UINT>(kHomeControl) ||
+                           id == static_cast<UINT>(kHomeControl) || id == static_cast<UINT>(kNotifyPanelOpenControl) ||
                            (id >= static_cast<UINT>(kPeerFirst) && id <= static_cast<UINT>(kPeerLast));
     if (bluetooth && !app.serviceStarted) {
         LOGI("[LICENSE] Bluetooth command %u refused: Bluetooth control is not running", id);
@@ -3043,6 +3156,7 @@ void OnCommand(App& app, UINT id) {
     if (id==kGuideOpenControl) { SetGuideOpen(app, true); return; }
     if (id==kGuideCloseControl) { SetGuideOpen(app, false); return; }
     if (id==kNotifyPanelCloseControl) { SetNotifyPanelOpen(app, false); return; }
+    if (id==kNotifyPanelOpenControl) { StartOpenApp(app); return; }
     if (id==kDumpMenuCommand) {
         if (app.selfTestMenu) { SyncMenu(app); LogMenu(app.menu, L""); }
         return;
@@ -3430,7 +3544,7 @@ void PasteToPhone(HWND window,App& app){
 bool IsPersonInput(const MSG& message, HWND mainWindow, POINT& lastMove) {
     const UINT m = message.message;
     const bool press = m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN || m == WM_XBUTTONDOWN ||
-                       m == WM_NCLBUTTONDOWN || m == WM_NCRBUTTONDOWN || m == WM_MOUSEWHEEL ||
+                       m == WM_NCLBUTTONDOWN || m == WM_NCRBUTTONDOWN || m == WM_MOUSEWHEEL || m == WM_MOUSEHWHEEL ||
                        m == WM_KEYDOWN || m == WM_SYSKEYDOWN;
     if (!press) {
         if (m != WM_MOUSEMOVE || GetForegroundWindow() != mainWindow) {
@@ -3507,14 +3621,23 @@ LRESULT CALLBACK VideoWindowProc(HWND window, UINT message, WPARAM wParam, LPARA
             }
             if(message!=WM_MOUSEMOVE)return 0;
         }
-        if(message==WM_MOUSEWHEEL && GetFocus()==window){
+        // Each notch goes to the phone as wheel ticks (vertical) or AC pan ticks (horizontal) at the
+        // pointer (control_queue.h TicksFor). WM_MOUSEHWHEEL's positive delta scrolls right.
+        if((message==WM_MOUSEWHEEL || message==WM_MOUSEHWHEEL) && GetFocus()==window){
+            const bool vertical=message==WM_MOUSEWHEEL;
             POINT mouse{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};ScreenToClient(window,&mouse);
             RECT bounds{};GetClientRect(window,&bounds);
             auto point=MirrorPoint(mouse.x,mouse.y,bounds.right,bounds.bottom,g_app->pictureWidth,g_app->pictureHeight);
             if(point && g_app->control.State().focused){
-                const int steps=g_app->wheel.Add(GET_WHEEL_DELTA_WPARAM(wParam),g_app->video.Frames().Stamp().generation,GetTickCount64());
-                for(int i=0;i<std::abs(steps);++i)g_app->control.Submit(steps>0?ControlKind::ScrollUp:ControlKind::ScrollDown,point->first,point->second);
-            }else g_app->wheel.Reset();
+                auto& steps=vertical?g_app->wheel.vertical:g_app->wheel.horizontal;
+                const int notches=steps.Add(GET_WHEEL_DELTA_WPARAM(wParam),g_app->video.Frames().Stamp().generation,GetTickCount64());
+                const ControlKind kind=WheelKind(vertical,notches);
+                for(int i=0;i<std::abs(notches);++i)g_app->control.Submit(kind,point->first,point->second);
+            }else{
+                g_app->wheel.Reset();
+                // On the picture but control is off: say why in the log (rate-limited), as a press does.
+                if(point)g_app->control.NoteIgnored(WheelKind(vertical,GET_WHEEL_DELTA_WPARAM(wParam)));
+            }
             return 0;
         }
         if(message==WM_CHAR){
@@ -3554,6 +3677,7 @@ LRESULT CALLBACK VideoWindowProc(HWND window, UINT message, WPARAM wParam, LPARA
                 }
                 return static_cast<LRESULT>(reply);
             }
+            if(wParam==6 && lParam==0)return kIosctlWheelReply;
             // iosctl gives this window the focus first, which turns phone control on.
             if(GetFocus()!=window)return 0;
             g_app->wheel.Reset();
@@ -3823,6 +3947,8 @@ LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
             OnLicenseTick(*app);
         } else if (wParam == kAdapterTimer) {
             CheckAdapter(*app);
+        } else if (wParam == kOpenAppTimer) {
+            OnOpenAppTimer(*app);
         // The two self-test timers act only when their option was given: a timer
         // message can be posted by any program running as this user.
         } else if (wParam == kDeviceLossTimer && app->selfTestDeviceLossSeconds > 0) {
@@ -3978,6 +4104,7 @@ LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
             SavePlacement(*app);
         }
         RemovePropW(window, kPrimaryProperty);
+        StopOpenApp(*app);  // zeroes an app name still waiting to be typed
         // Stop everything while the windows still exist; the swap chain needs its window.
         Shutdown(*app);
         PostQuitMessage(0);
@@ -4348,7 +4475,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     if(!app.guide.Create(app.window,instance,guideCommands)){
         LOGW("[UI] the setup guide could not be created (error %lu)",GetLastError());
     }
-    if(!app.notifyPanel.Create(app.window,instance,kNotifyPanelCloseControl)){
+    if(!app.notifyPanel.Create(app.window,instance,kNotifyPanelCloseControl,kNotifyPanelOpenControl)){
         LOGW("[UI] the notification panel could not be created (error %lu)",GetLastError());
     }
     app.controlHelp=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,

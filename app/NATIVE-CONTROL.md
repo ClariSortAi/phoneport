@@ -5,7 +5,7 @@ PhonePort uses the PC's BLE keyboard and mouse service to control an iPhone whil
 ## Pair and connect
 
 1. Start PhonePort from the Start menu or with `phoneport --frames` (a ZIP build: `AirWindowsNative.exe --frames` in 0.3.1-rc.5 and earlier) and connect the phone through Screen Mirroring.
-2. Enable AssistiveTouch on the iPhone.
+2. Enable AssistiveTouch on the iPhone (Settings > Accessibility > Touch > AssistiveTouch).
 3. Click the phone button at the left of the button row. It reads **Pair Bluetooth** at first and changes as pairing goes on. In the phone's main Settings > Bluetooth screen, select the PC's Bluetooth name. Its name may differ from a renamed AirPlay receiver.
 4. Click the phone button again and choose the phone you are mirroring. Its dot turns green when the Bluetooth and AirPlay identities match. Wait for that before sending input. You choose once for each phone.
 
@@ -35,7 +35,16 @@ From 1.0.3 the Home button sends the keyboard shortcut Command+H (Command down, 
 
 A right-click inside the phone picture sends an 80 ms Button 2 pulse at that position and releases there. It goes Home only after the user maps it: on the iPhone, open Settings > Accessibility > Touch > AssistiveTouch > Pointer Devices > Devices > your PC > Customize Additional Buttons, right-click the picture, then assign the detected Button 2 to **Home**. Before 1.0.3 the Home button sent the same pulse and needed this mapping. A right-click in the bars beside the picture opens the PhonePort menu, as do the Menu button and the Alt key. Neither path changes the report descriptor or the pairing.
 
-A left-button drag scrolls a list. Mouse-wheel and vertical trackpad input accumulate to one swipe per 120 Windows wheel units, so small trackpad packets no longer each launch a full swipe. Multiple notches are preserved up to four per event. Remainders expire after 500 ms and reset on focus loss, outside-picture scrolling or picture-generation changes. This follows [Windows wheel-delta guidance](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-mousewheel). Horizontal trackpad scrolling is not implemented. A mouse drag from the bottom edge did not reliably reproduce Home; use the Home button instead.
+From 1.1.0, scrolling is wheel input, not a drag. The wheel and the trackpad send HID wheel ticks on the relative mouse report (five bytes: buttons, dx, dy, wheel, AC pan). One vertical notch (120 Windows wheel units) is 3 wheel ticks of one unit. One horizontal notch (`WM_MOUSEHWHEEL`) is 8 AC pan ticks. Before the ticks the pointer hovers at the point under the mouse with no button, and a long jump gets time to settle. iOS scrolls what is under the pointer, so the screen edges are no longer a hazard. Notches accumulate per direction, up to four per event. Remainders expire after 500 ms and reset on focus loss, outside-picture scrolling or picture-generation changes. This follows [Windows wheel-delta guidance](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-mousewheel). At most two scroll notches wait in the queue, in any mix of directions; more are dropped, because a notch takes about 0.3 to 1 s over Bluetooth.
+
+Seen on an iPhone 11 on iOS 26 on 2026-12-10 (exact version not recorded): wheel ticks scroll a list with Perform Touch Gestures on and off. A wheel byte of -1 moves the content down, towards the top of the list, as a PC wheel turned up does; +1 moves it up. Five ticks moved a list about 170 to 240 px in a 500 by 1080 picture, and two notches of three about 110 to 157 px. Eight AC pan ticks turned a Home Screen page. The owner rolled a real PC wheel on a test build with the same wheel sign and said the direction is right. On an iPhone 15 Pro Max on iOS 27.2.1 the same day, `flick` scrolled a list both ways with Perform Touch Gestures off: four notches moved it about the flick distance of 300 px in a 498 by 1080 picture. There `page right` showed the next Home Screen page and `page left` came back to the first, so the pan sign `kPanRightSign` in `src/control_queue.h` (+1) is right. The finished build has not been tried with a real PC wheel. iOS ignores every button on the relative report, so presses go on the absolute report.
+
+A left-button drag is a held press: PhonePort reports button 1 down on the absolute report, moves, and releases. A short drag, about 60 px in a 500 px wide picture, worked on both test phones. How long the iPhone keeps the press down depends on its iOS version and on AssistiveTouch's Perform Touch Gestures switch:
+
+- iOS 26 (iPhone 11): with the switch on, every press became a touch about 0.12 s long. With it off, the press held until release: a settings slider was dragged both ways, and a second session reported slide-to-confirm controls in two third-party apps working.
+- iOS 27.2.1 (iPhone 15 Pro Max): with the switch on or off, the iPhone released a press about 0.3 s after it started once the pointer moved. A press kept still stayed down until release. A long drag or a slide-to-confirm stops partway, so they are not dependable on iOS 27 in this version.
+
+A drag does not scroll a list. With the switch off a press held 0.85 s on a Back button acted as a tap on release on iOS 26: a long-press menu is not available there. On iOS 27 it was not tried. A mouse drag from the bottom edge has not been confirmed to go Home on a phone; use the Home button instead.
 
 ## Text and focus
 
@@ -51,7 +60,7 @@ Focus loss, pause, stream loss, sender change and geometry changes cancel pendin
 
 ## Verification and troubleshooting
 
-The 2026-10-30 bench observed native typing, relative movement, absolute coordinates, two absolute-button clicks and a list drag on an iPhone. The user confirmed clicking, typing and returning focus through the GUI. Claude Code's later session reports taps, list drags, Home and Camera workflows on that running build, with intermittent failures. Paste and wheel still need separate live checks. A submitted HID report is not proof of a visible result.
+The 2026-10-30 bench observed native typing, relative movement, absolute coordinates, two absolute-button clicks and a list drag on an iPhone. The user confirmed clicking, typing and returning focus through the GUI. Claude Code's later session reports taps, list drags, Home and Camera workflows on that running build, with intermittent failures. Those runs came before 2026-12-10, when the press was found to depend on the iOS version and on Perform Touch Gestures (see the drag paragraph above). From 1.1.0 a drag no longer scrolls. If a slider or slide-to-confirm control stops partway, look at the phone before trying again. On iOS 26 a long drag holds only while Perform Touch Gestures is off. On iOS 27 a long drag is not dependable in this version; use another control in the app if it has one. Paste still needs a separate live check, and so does wheel scrolling from a real PC wheel in the 1.1.0 build. A submitted HID report is not proof of a visible result.
 
 The receiver selects by the intended fingerprint, never by subscriber count, and the loss of the selected phone does not select another one. Preserve unrelated bonds.
 

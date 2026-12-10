@@ -43,6 +43,8 @@ Open the PNG with your image tool. Choose a visible target, then supply its coor
 
 Output is one JSON object per result. `submitted` means Windows accepted the input sequence for PhonePort; verify the phone's visible result. A screenshot or pixel difference cannot establish that the intended action succeeded.
 
+From 1.1.0, the result of `flick` and `page` also has `sent`: `wheel`, with `notches` (the number sent), or `drag`.
+
 ## Commands
 
 | Command | Behavior |
@@ -59,10 +61,10 @@ Output is one JSON object per result. `submitted` means Windows accepted the inp
 | `home` | Command+H, which goes Home with no setup on the phone. A receiver older than 1.0.3 gets one right-button pulse instead, which needs Button 2 mapped to Home; the output's `sent` says which (`command+h` or `button2`) and a warning goes to standard error |
 | `type "text"` | 1 to 1,024 characters: US ASCII, tabs and newlines, plus the accented letters and symbols the iPhone's U.S. keyboard types with Option (é, ñ, ü, ç, curly quotes, dashes, € and others; the list is `PhoneKeys.OptionCharacters`). Anything else is refused before input, with the receiver's wording: `Text not sent: "Ж" cannot be typed on the iPhone's U.S. keyboard layout.` |
 | `key NAME` | One key: `enter`, `tab`, `backspace`, `left`, `right`, `up`, `down`, `space`, and from 1.0.3 `escape`, `delete` (forward), `pageup`, `pagedown`. Or a shortcut: the phone's modifiers `cmd`, `shift`, `option`, `ctrl` joined to a key with `+`, for example `cmd+a`, `cmd+shift+z`, `option+left`, `shift+right`. A letter or digit needs a modifier. A receiver older than 1.0.3 refuses shortcuts and the new names, and nothing is sent |
-| `swipe X1 Y1 X2 Y2 [ms]` | Paced list drag; default 400 ms |
-| `flick X1 Y1 X2 Y2 [ms]` | Linear drag and immediate release; default 180 ms |
-| `page left\|right` | One horizontal flick toward the preceding/following page |
-| `hold MS` | Set the initial dwell for `flick` and `page`, 0–350 ms. Defaults: `flick` 40 ms (a longer still press on a list row opens the row), `page` 300 ms (Home Screen paging needs the dwell) |
+| `swipe X1 Y1 X2 Y2 [ms]` | Press, paced drag, release; default 400 ms. For a slider, a slide-to-confirm control or moving an item. A short drag works. A long drag depends on the iOS version (see [Scrolling and drags](#scrolling-and-drags)). It does not scroll a list |
+| `flick X1 Y1 X2 Y2 [ms]` | From 1.1.0, with four arguments in background mode on a 1.1.0 or later receiver: scrolls a list as wheel ticks at the start point, 1 to 12 notches, one per 6.5% of the picture height, a finger moving up scrolls down. A mostly sideways flick sends one sideways notch; a finger moving left shows the page to the right. A diagonal flick, a fifth argument (`ms`), `--foreground` or an older receiver sends the old linear drag instead, default 180 ms |
+| `page left\|right` | One sideways notch at 50% width and 78% height on a 1.1.0 or later receiver. `right` shows the page to the right, as a finger moving left does (seen on iOS 27.2.1). Otherwise one horizontal drag toward that page |
+| `hold MS` | Set the initial dwell for `flick` and `page` when they are sent as a drag, 0 to 350 ms. Defaults: `flick` 40 ms (a longer still press on a list row opens the row), `page` 300 ms (Home Screen paging needs the dwell). It has no effect on wheel notches |
 | `down X Y; move X Y; up X Y` | Bounded drag primitives; down/up must share a batch |
 | `wait MS` | Fixed wait, at most 5 seconds per command |
 | `changed` | Compare pixels with the frame before the last input |
@@ -72,6 +74,20 @@ Output is one JSON object per result. `submitted` means Windows accepted the inp
 Pass one quoted command batch. Semicolons inside quoted text remain text. For example, PowerShell can pass `'type "first; second"'`. Quote paths containing spaces. The full batch is parsed before input begins; unknown commands and invalid coordinates stop it. `tapv` and `gov` are deliberately rejected: there is no automatic input replay.
 
 Prefer short batches ending with an observation. Capture and inspect a new image before choosing an action on an unfamiliar screen. `settle` ignores the animated status area; a live viewfinder may never settle. Use `wait` and `shot` for Camera. `changed` reports pixels, not task success.
+
+## Scrolling and drags
+
+From 1.1.0, all scrolling goes to the phone as wheel ticks (vertical) and AC pan ticks (sideways), which scroll with Perform Touch Gestures on or off (seen on iOS 26; on iOS 27.2.1 seen with the switch off). A drag is no longer how a list is scrolled. On iOS 26 with the switch off, a drag on a list holds the press and the list does not move.
+
+- Scroll a list: `flick X1 Y1 X2 Y2` with four arguments. Start where the list is, end where a finger would stop. Check `sent` is `wheel`.
+- Turn a Home Screen page: `page left` or `page right`.
+- Slider, slide-to-confirm control, moving an item: `swipe`, or `down X Y; wait 150; move ...; wait 500; up X Y`. A short drag (about 60 px in a 500 px wide picture) works.
+- A long held drag or a slide-to-confirm depends on the iOS version. iOS 26: the press holds when Perform Touch Gestures is off; with it on, every press becomes a touch about 0.12 seconds long. iOS 27.2.1: the iPhone releases a moving press about 0.3 seconds after the press, with the switch on or off, so a long drag stops partway. It is not dependable on iOS 27 in this version.
+- Look at the picture after every drag. Do not repeat a failed slide-to-confirm; tell the user.
+- On iOS 26 a long press that opens a menu is not available; on iOS 27 it was not tried. On iOS 26 with the switch off, a press held for 0.85 seconds on a Back button acted as a tap on release.
+- `sent` is `drag` when the receiver is older than 1.1.0, when you gave `ms`, when you used `--foreground` or when the flick was diagonal. Then the old drag ran. Do not expect it to scroll with Perform Touch Gestures off.
+- iosctl finds out whether the receiver sends wheel ticks with `WM_APP + 40`, wParam 6 (see below). It asks once and sends no input.
+- The receiver merges notches for the same direction at the same point and sends them one after another, so a 12-notch flick takes a few seconds to finish. It keeps at most two scroll actions waiting and logs any notch it has to drop. Look at the picture after each flick.
 
 ## Target maps
 
@@ -157,7 +173,7 @@ With a ZIP or source build, give the full path to `iosctl.exe` as the command.
 | `phoneport_status` | Setup check with the next step and the [licence state](#licence-state), as `--doctor`. No input, no focus change |
 | `phoneport_screenshot` | The phone's picture as JPEG or PNG, with its width, height and age. `x`, `y`, `width` and `height` return one region enlarged for reading. No input, no focus change |
 | `phoneport_tap` | One tap |
-| `phoneport_swipe` | One drag; `flick` makes it fast and straight |
+| `phoneport_swipe` | Without `flick`: press, drag and release, for a slider or moving an item. A short drag works; a long drag depends on the iOS version (see [Scrolling and drags](#scrolling-and-drags)). With `flick` true: scroll a list, or turn a page when the flick is sideways; give no `duration_ms`, because a flick with one is sent as a fast drag |
 | `phoneport_type` | Text, 1 to 1,024 characters, into the focused field; the same characters as `type` |
 | `phoneport_key` | One key or shortcut, as `key NAME` |
 | `phoneport_home` | Home, as `home`: Command+H, or Button 2 on a receiver older than 1.0.3 |
@@ -176,7 +192,7 @@ What a host should know:
 
 The self-test covers the protocol answers, argument refusal, coordinate conversion, the licence answers and a screenshot read over a real local pipe. It sends no input.
 
-Home and shortcuts go to the video window as the private message `WM_APP + 40` (`0x8028`), which PhonePort 1.0.3 and later handle. `iosctl` first sends it with wParam 0 and no input; the receiver answers `0x50503031`, and an older receiver answers 0. wParam 1 is Home; wParam 2 is one key with lParam = HID usage | modifiers << 8 (Ctrl 1, Shift 2, Option 4, Command 8). From 1.0.5, wParam 4 sends no input and asks about the person at the PC: the answer has `0x5050` in its top 16 bits, the chosen wait in seconds in bits 32 to 47 and, in the low 32 bits, the milliseconds since the person's last mouse or keyboard input to PhonePort's window (`0xFFFFFFFF` when there was none in this run). From 1.0.5, wParam 5 sends no input and asks for the licence state: the answer has `0x5050304C` in its high 32 bits, bits 17 to 31 reserved, bit 16 set when this copy cannot offer Buy because it runs as administrator, the kind in bits 8 to 15 (0 waiting for the Store, 1 not a Store copy, 2 bought, 3 trial, 4 trial ended) and the trial's days left in bits 0 to 7 (255 when unknown). An answer without that tag, such as the 0 an older receiver gives, reads as `unknown`. Plain keys still go as key messages, so they keep working with older receivers.
+Home and shortcuts go to the video window as the private message `WM_APP + 40` (`0x8028`), which PhonePort 1.0.3 and later handle. `iosctl` first sends it with wParam 0 and no input; the receiver answers `0x50503031`, and an older receiver answers 0. wParam 1 is Home; wParam 2 is one key with lParam = HID usage | modifiers << 8 (Ctrl 1, Shift 2, Option 4, Command 8). From 1.0.5, wParam 4 sends no input and asks about the person at the PC: the answer has `0x5050` in its top 16 bits, the chosen wait in seconds in bits 32 to 47 and, in the low 32 bits, the milliseconds since the person's last mouse or keyboard input to PhonePort's window (`0xFFFFFFFF` when there was none in this run). From 1.0.5, wParam 5 sends no input and asks for the licence state: the answer has `0x5050304C` in its high 32 bits, bits 17 to 31 reserved, bit 16 set when this copy cannot offer Buy because it runs as administrator, the kind in bits 8 to 15 (0 waiting for the Store, 1 not a Store copy, 2 bought, 3 trial, 4 trial ended) and the trial's days left in bits 0 to 7 (255 when unknown). An answer without that tag, such as the 0 an older receiver gives, reads as `unknown`. From 1.1.0, wParam 6 with lParam 0 sends no input and asks whether `WM_MOUSEWHEEL` (`0x020A`) and `WM_MOUSEHWHEEL` (`0x020E`) become wheel and AC pan ticks on the phone: a 1.1.0 receiver answers `0x50503057`, an older one answers 0. When it does, iosctl posts one wheel message per notch to the video window, 120 ms apart, with the delta (120 per notch) in the high word of wParam and the point in screen coordinates in lParam. A positive vertical delta scrolls up, a positive sideways delta scrolls right. The receiver hovers at the point, then sends 3 wheel ticks per vertical notch or 8 pan ticks per sideways notch. Plain keys still go as key messages, so they keep working with older receivers.
 
 Device run, 2026-11-20: all eight tools ran against an iPhone 14 Pro mirrored to the 1.0.1 receiver from the Microsoft Store, in the background, while another program had the keyboard and mouse. The run opened Spotlight, typed a search, pressed Enter, tapped Calculator keys one at a time and in a batch, went Home and paged the Home Screen both ways. A separate Claude Code session that was given the server opened Calculator and worked out 12 × 12 in 21 seconds with four tool calls. A minimized window refused input and sent nothing. During that run a scripted tap and Home landed while the owner was using the mirrored phone by hand, six seconds after his last click. The rule that a front PhonePort window with a person at the PC refuses input was added because of it and then seen to work: with PhonePort in front and the owner's last input 21 seconds old, a command-line `wake` and an MCP key press were both refused and sent nothing. The same phone then mirrored to the 1.0.2 build itself, with a second paired iPhone connected over Bluetooth: PhonePort let go of the other phone, the mirroring one was chosen, and search, typing, Enter, a batch of taps, Home and paging all worked through the MCP server. Not run that day: `--foreground` with PhonePort in front, the held-mouse-button refusal, and landscape.
 

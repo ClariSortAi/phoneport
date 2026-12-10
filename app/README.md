@@ -44,7 +44,7 @@ The window has one row of buttons above the picture and a status bar below it. F
 | Hardware/software decoding | Video > Decoder |
 | Fit window to picture | View > Fit window to video; leaves room for the buttons and status bar |
 | Video statistics | View > Stream details in status bar |
-| iPhone notifications | Receiver > Show iPhone notifications, Let agents read notifications and Notification apps (both greyed out while Show is off); View > Notifications panel. See [iPhone notifications](NOTIFICATIONS.md) |
+| iPhone notifications | Receiver > Show iPhone notifications, Let agents read notifications and Notification apps (both greyed out while Show is off); View > Notifications panel. The panel lists newest first by the phone's time; a click on one offers Open <app> on the iPhone and Copy text. See [iPhone notifications](NOTIFICATIONS.md) |
 
 Rename, Resolution, Frame rate, Decoder and the H.265 setting restart the AirPlay service, which ends a session in progress. The idle screen then says so; start Screen Mirroring again.
 

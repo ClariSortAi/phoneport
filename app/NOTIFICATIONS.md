@@ -6,7 +6,7 @@ From 1.1.0, PhonePort can show your iPhone's notifications in its window, and ca
 
 PhonePort reads the notifications your iPhone shows: the app, the title, the subtitle, the full message and the time. It uses the Bluetooth link PhonePort already has with the phone. You install nothing on the iPhone.
 
-- A panel beside the phone picture lists them, newest first.
+- A panel beside the phone picture lists them, newest first by the phone's own time. Click one to open its app on the iPhone or copy its text.
 - A second switch lets an agent read the same list. Agents get exactly the text you see. Nothing is masked or shortened, and that includes sign-in codes.
 - PhonePort only reads. It cannot dismiss a notification, answer one, or tap anything because of one. To act on a notification, an agent uses the normal phone tools.
 
@@ -18,23 +18,34 @@ You need a phone that is paired and selected, with control working as in [Native
 
 1. In PhonePort, open Menu > Receiver > Show iPhone notifications. The notifications panel opens beside the picture.
 2. The status bar says "Notifications: starting", then "Notifications: waiting for the iPhone. If it asks, tap Allow."
-3. Look at the iPhone. It asks: "Allow [PC name] to Receive Your iPhone Notifications?" [PC name] is your PC's name as the iPhone shows it. Tap Allow.
+3. Look at the iPhone. It asks: "Allow <PC name> to Receive Your iPhone Notifications?" with Don't Allow and Allow. <PC name> is your PC's name as the iPhone shows it. Tap Allow.
 4. The panel fills with what the iPhone is showing. Notifications that arrive later are added to the top.
 
 The iPhone asks once. If it does not ask, and the panel stays empty, see [if something is wrong](#if-something-is-wrong). An iPhone with no notifications looks the same as one that is waiting for you to tap Allow.
 
 PhonePort remembers both switches between runs.
 
+Seen on 2026-12-10: on an iPhone 15 Pro Max on iOS 27.2.1, paired with the PC that day, the iPhone showed this question. Allow was tapped, and PhonePort then read the 262 notifications already on the phone and the 24 that arrived while it watched. On an iPhone 11 that was already paired, the iPhone did not ask, and PhonePort was reading after 3.5 seconds. After PhonePort restarted, it was reading again in about 5 seconds with no question. Not tried on a phone: Don't Allow, Windows Phone Link linked to the same phone, and a second Bluetooth adapter in the PC.
+
 ## What you see
 
 The panel shows, for each notification, the app name, the time, the title in bold, the subtitle and the full message, wrapped to the panel's width. The header shows the state and the count, for example "1 notification" or "No notifications".
 
 - The time is the phone's own clock. A notification from today shows the time. An older one shows the date and the time.
-- A notification that was already on the iPhone when PhonePort started reading is marked "earlier". PhonePort reads the newest 50 of those. It does not read older ones.
+- A notification that was already on the iPhone when PhonePort started reading is marked "earlier". The iPhone replays those app by app, not in time order. PhonePort reads up to 200 of them, the last 200 to arrive, and skips any beyond that. Reading 200 takes at least 20 seconds, because requests go out at most ten a second.
 - A notification you clear on the iPhone stays in the list greyed, with the words "Cleared on the iPhone", until it ages out. It shows no text.
 - If the iPhone sent only the start of a long message, the panel says: "The iPhone sent only the start of this message."
 - If PhonePort could not read a notification's text, the panel says: "PhonePort could not read the text of this notification."
 - Invisible and direction-changing characters are removed from the text, so the panel and an agent read the same words. Joiners that some scripts and emoji need are kept.
+
+The panel is ordered by the phone's own time, newest first, so a notification that was already on the iPhone sits where it belongs in time. One with no time from the phone goes above the dated ones if it arrived while PhonePort was reading, and below them if it was already there.
+
+Click a notification, or right-click it, to select it. A menu offers two things:
+
+- **Open <app> on the iPhone** sends Home, then Command+Space (Search), then the app's name, then Enter, with a pause after each step. The app opens in the mirror. It works only while the selected iPhone is mirroring and PhonePort controls it, and it stops if control leaves the picture. If the app's name has characters PhonePort cannot type, the status bar says so and nothing is sent. When the iPhone gave no app name, the menu shows the app's id instead (a bundle id such as com.example.app) and Open types that id into Search, which may open something other than the app.
+- **Copy text** puts the app name, title, subtitle and message on the PC clipboard. It has not been tried on real notifications from a phone yet.
+
+Opening an app does not open the notification itself. Seen on an iPhone 11 on 2026-12-10: Open sent Home, Search, the app name and Enter, and the app opened in the mirror.
 
 Show or hide the panel with View > Notifications panel. The panel and the setup guide share one column, so opening one closes the other. Hiding the panel does not stop PhonePort from reading. It does clear the panel's own copy of the text.
 
@@ -75,7 +86,7 @@ While Show iPhone notifications is off, Let agents read notifications and Notifi
 
 ## Choose apps
 
-By default PhonePort reads every app. To narrow it, open Menu > Receiver > Notification apps. It is greyed out while Show iPhone notifications is off. The list starts with All apps, then one item per app that has sent a notification since PhonePort started reading. Tick the apps you want. PhonePort then keeps only those, and drops stored notifications from the others at once. Choose All apps to go back to every app.
+By default PhonePort reads every app. To narrow it, open Menu > Receiver > Notification apps. It is greyed out while Show iPhone notifications is off. The list starts with All apps, then one item per app that has sent a notification since PhonePort started reading. Tick the apps you want. PhonePort then keeps only those, and drops stored notifications from the others at once. Choose All apps to go back to every app. The app filter has not been tried on a phone yet.
 
 The choice is saved. An app you ticked stays in the list even when it has not sent anything yet. The list shows up to 64 apps.
 
@@ -94,7 +105,7 @@ Turning the switch off in PhonePort does not change the iPhone's own setting for
 
 The iPhone decides what it sends. If it holds back a notification's text, for example when it is locked and Show Previews is set to When Unlocked or Never, the panel shows: "The iPhone hid this text. Unlock it or change Show Previews in its Notifications settings." An agent gets a record with `text_hidden_by_phone` set to true and empty text.
 
-To see the text, unlock the iPhone, or change Settings > Notifications > Show Previews to Always.
+To see the text, unlock the iPhone, or change Settings > Notifications > Show Previews to Always. A locked phone and the Show Previews settings have not been tried with PhonePort on a phone yet.
 
 What a Focus (Do Not Disturb) does to the notifications PhonePort receives has not been tested.
 

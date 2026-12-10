@@ -26,6 +26,22 @@ sealed class McpServer {
     static readonly string[] Versions={"2025-11-25","2025-06-18","2025-03-26","2024-11-05"};
     internal static readonly JavaScriptSerializer Json=new JavaScriptSerializer{MaxJsonLength=64*1024*1024};
     static readonly string[] BatchCommands={"tap","move","down","up","swipe","flick","home","wake","page","type","key","hold","wait","settle","changed"};
+    // What a swipe and a flick do, in the instructions and the tool description alike. Facts seen
+    // on phones on 2026-12-10: a short drag works; on iOS 26 a press holds only with Perform Touch
+    // Gestures off; on iOS 27.2.1 a moving press is released after about 0.3 s with the switch on
+    // or off; wheel scrolling works with it on and off on iOS 26 and with it off on iOS 27.2.1;
+    // on iOS 26 no long press reached the phone; on iOS 27 a long-press menu was not tried.
+    internal const string SwipeRule=
+        "phoneport_swipe presses, drags and releases: use it for a slider, a slide-to-confirm control or moving an item. "+
+        "A short drag works. A long held drag or a slide-to-confirm depends on the iPhone's iOS version: on iOS 26 the press holds when Perform Touch Gestures (Settings > Accessibility > Touch > AssistiveTouch) is off; "+
+        "on iOS 27 the iPhone releases a moving press after about 0.3 s with the switch on or off, so the drag can stop partway. "+
+        "Look at the picture afterwards, and do not repeat a failed slide-to-confirm. "+
+        "To scroll a list or turn a page, call phoneport_swipe with flick true: a list moves by about the distance from start to end, as a finger moving that way would move it, and a sideways flick turns one page. "+
+        "With PhonePort 1.1.0 or later and background input (the default), this scrolls with Perform Touch Gestures on or off (seen on iOS 26; on iOS 27.2.1 seen with it off). Otherwise a flick is sent as a fast drag, which scrolls a list only while Perform Touch Gestures is on. "+
+        "On iOS 26 a long-press menu is not available (a 0.85 s press acted as a tap); on iOS 27 it was not tried.";
+    // Added to the instructions with --foreground, where every flick is the fast drag.
+    internal const string ForegroundFlick=
+        "In this mode a flick is always sent as a fast drag: it scrolls a list only while Perform Touch Gestures is on. If the user has turned it off, a list does not move; tell the user that scrolling needs iosctl without --foreground. ";
     // What the host's model is told once, at the start. The sentence about how input is
     // delivered differs by mode, because it decides what the model should tell the user.
     internal static string Instructions(bool foreground) {
@@ -37,8 +53,9 @@ sealed class McpServer {
         "Never repeat an action because its result is unclear: look first. A tool that reports an error may still have sent input, and its result says so. "+
         "Typing needs a text field with a visible cursor. It takes US ASCII and the accented letters and symbols the iPhone's U.S. keyboard types with Option, such as \u00E9, \u00F1, \u00FC, \u00E7, curly quotes, dashes and \u20AC; emoji and other scripts are refused. "+
         "Home sends Command+H, which needs no setup on the iPhone. phoneport_key also presses shortcuts such as cmd+a, cmd+c and cmd+v. "+
+        SwipeRule+" "+
         (foreground
-            ?"Each input brings the PhonePort window to the front for a moment. If the user is working in another window, Windows refuses and no input is sent: ask the user to click the PhonePort window. "
+            ?"Each input brings the PhonePort window to the front for a moment. If the user is working in another window, Windows refuses and no input is sent: ask the user to click the PhonePort window. "+ForegroundFlick
             :"Input goes to the PhonePort window in the background: the window does not need to be in front, and the PC's pointer and keyboard are not used, so the user can keep working. "+
              "If a result says someone is using the phone, the user touched the PhonePort window moments ago or during your input. The result says how many seconds to wait: wait, take a new screenshot because the screen may have changed, then continue. Ask the user only if it keeps happening. ")+
         "Ask the user before a step that sends a message, pays, deletes something or changes a setting. "+
@@ -292,7 +309,7 @@ sealed class McpServer {
         const string X="pixels from the left edge of the newest full screenshot",Y="pixels from the top edge of the newest full screenshot";
         var format=Field("string","jpeg (default, smaller) or png (exact pixels).");format["enum"]=new[]{"jpeg","png"};
         var key=Field("string","The key to press: "+PhoneKeys.KeyNames+". For a shortcut, join the iPhone's modifier keys (cmd, shift, option, ctrl) and a key with +, for example cmd+a, cmd+shift+z, option+left or shift+right. A letter or digit needs a modifier.");
-        var duration=Field("integer","Length of the drag in milliseconds. Default 400, or 180 with flick.");duration["minimum"]=50;duration["maximum"]=900;
+        var duration=Field("integer","Length of the drag in milliseconds. Default 400. Leave it out with flick: a flick given a duration is sent as a fast drag, not as scrolling.");duration["minimum"]=50;duration["maximum"]=900;
         return new List<object>{
             Tool("phoneport_status","PhonePort status",
                 "Report whether PhonePort is running, the iPhone is mirroring and Bluetooth control is ready, with the next setup step when it is not, and the licence state (license: full, trial, trial_ended, no_store_licence or unknown). Sends no input and takes no focus. Call it first, and after any tool error.",
@@ -308,11 +325,11 @@ sealed class McpServer {
                 "Tap one point on the iPhone, then return the picture taken after the wait. Take coordinates from the newest full screenshot. Read the returned picture before the next action, and never repeat a tap because its result is unclear.",
                 false,new Dictionary<string,object>{{"x",Field("number","Where to tap: "+X+".")},{"y",Field("number","Where to tap: "+Y+".")},{"wait_ms",wait()}},"x","y"),
             Tool("phoneport_swipe","Drag on the iPhone",
-                "Press at one point, drag to another and release, then return the picture. To scroll a list down, drag upward: start low and end higher. Start at the left edge to go back. "+
-                "Set flick for a fast straight drag, for example to move between Home Screen pages.",
+                "Press at one point, drag to another and release, then return the picture. "+SwipeRule+" "+
+                "To scroll a list down, flick upward: start low and end higher. A PhonePort receiver older than 1.1.0 sends a flick as a fast drag.",
                 false,new Dictionary<string,object>{{"x1",Field("number","Start: "+X+".")},{"y1",Field("number","Start: "+Y+".")},
                     {"x2",Field("number","End: "+X+".")},{"y2",Field("number","End: "+Y+".")},
-                    {"duration_ms",duration},{"flick",Field("boolean","true for a fast straight drag released at once; false (default) for a paced list drag.")},{"wait_ms",wait()}},"x1","y1","x2","y2"),
+                    {"duration_ms",duration},{"flick",Field("boolean","true to scroll a list or turn a page; false (default) to press, drag and release.")},{"wait_ms",wait()}},"x1","y1","x2","y2"),
             Tool("phoneport_type","Type on the iPhone",
                 "Type text into the text field that has the cursor, then return the picture. Tap the field first and check that a cursor is visible. 1 to 1,024 characters: US ASCII letters, digits, punctuation, tab and newline, plus the accented letters and symbols the iPhone's U.S. keyboard types with Option (\u00E1 \u00E8 \u00EA \u00EB \u00F1 \u00E7 \u00DF \u00F8 \u00E6 \u201C \u201D \u2018 \u2019 \u2013 \u2014 \u2026 \u20AC \u00A3 \u00A9 \u00B0 and others). Emoji and other scripts are refused and nothing is typed. A newline presses Return.",
                 false,new Dictionary<string,object>{{"text",Field("string","The text to type.")},{"wait_ms",wait()}},"text"),
@@ -324,7 +341,7 @@ sealed class McpServer {
                 "Go to the iPhone's Home Screen, then return the picture. Sends Command+H, which needs no setup on the iPhone. A PhonePort receiver older than 1.0.3 gets Button 2 instead, which goes Home only after Button 2 is mapped to Home in AssistiveTouch; the result's warning says when that happened.",
                 false,new Dictionary<string,object>{{"wait_ms",wait()}}),
             Tool("phoneport_batch","Run several inputs",
-                "Run several commands in one call when the sequence is already known, then return the picture. Separate commands with semicolons: tap X Y; swipe X1 Y1 X2 Y2 [ms]; flick X1 Y1 X2 Y2 [ms]; page left|right; type \"text\"; key NAME; home; wait MS; settle [ms]; changed; hold MS; down X Y; move X Y; up X Y. "+
+                "Run several commands in one call when the sequence is already known, then return the picture. Separate commands with semicolons: tap X Y; swipe X1 Y1 X2 Y2 [ms] (press, drag, release); flick X1 Y1 X2 Y2 (scroll; with ms, a fast drag instead); page left|right (one page sideways); type \"text\"; key NAME; home; wait MS; settle [ms]; changed; hold MS; down X Y; move X Y; up X Y. "+
                 "Coordinates are full-screenshot pixels. The batch stops at the first failure and nothing is retried. End a batch before any step that cannot be undone, and look. "+
                 "An input needs a picture less than a second old, so after a wait of about a second on a screen that has stopped moving the next command is refused: put that command in a new call.",
                 false,new Dictionary<string,object>{{"commands",Field("string","The commands, separated by semicolons. Example: tap 120 640; wait 500; type \"hello\"; key enter")},{"wait_ms",wait()}},"commands")};
@@ -370,6 +387,12 @@ sealed class McpServer {
             throw new ArgumentException(name+" is outside the screenshot (0 to "+(shown-1).ToString(CultureInfo.InvariantCulture)+"). Take a new screenshot and use its pixels. Nothing was sent.");
         double mapped=Math.Max(0,Math.Min(native-1,(value+.5)*native/shown-.5));
         return mapped.ToString("0.###",CultureInfo.InvariantCulture);
+    }
+    // phoneport_swipe as batch words. A flick goes with four arguments, which the receiver may
+    // turn into wheel scrolling, unless the caller gave a duration: that asks for the fast drag.
+    internal static string[] SwipeWords(bool flick,bool timed,int duration,string x1,string y1,string x2,string y2) {
+        if(flick && !timed)return new[]{"flick",x1,y1,x2,y2};
+        return new[]{flick?"flick":"swipe",x1,y1,x2,y2,duration.ToString(CultureInfo.InvariantCulture)};
     }
     // phoneport_batch: input and timing commands only, with coordinates moved to phone pixels.
     internal static List<string[]> MapBatch(string script,Size shown,Size native) {
@@ -565,13 +588,14 @@ sealed class McpServer {
     object Act(string name,Dictionary<string,object> a) {
         int wait=(int)Optional(a,"wait_ms",700,0,5000,true);
         // Read every argument before the receiver is contacted, so a wrong call sends nothing.
-        double[] at=null;string text=null;int duration=0;bool flick=false;
+        double[] at=null;string text=null;int duration=0;bool flick=false,timed=false;
         switch(name) {
             case "phoneport_tap":at=new[]{Number(a,"x",0,4095),Number(a,"y",0,4095)};break;
             case "phoneport_swipe":
                 at=new[]{Number(a,"x1",0,4095),Number(a,"y1",0,4095),Number(a,"x2",0,4095),Number(a,"y2",0,4095)};
                 flick=OptionalBool(a,"flick",false);
-                duration=(int)Optional(a,"duration_ms",flick?180:400,50,900,true);break;
+                timed=Given(a,"duration_ms");
+                duration=(int)Optional(a,"duration_ms",400,50,900,true);break;
             case "phoneport_type":
                 text=Text(a,"text").Replace("\r\n","\n").Replace('\r','\n');
                 PhoneKeys.CheckText(text," Nothing was typed.");
@@ -592,8 +616,8 @@ sealed class McpServer {
         switch(name) {
             case "phoneport_tap":batch.Add(new[]{"tap",Native(at[0],shown.Width,width,"x"),Native(at[1],shown.Height,height,"y")});break;
             case "phoneport_swipe":
-                batch.Add(new[]{flick?"flick":"swipe",Native(at[0],shown.Width,width,"x1"),Native(at[1],shown.Height,height,"y1"),
-                    Native(at[2],shown.Width,width,"x2"),Native(at[3],shown.Height,height,"y2"),duration.ToString(CultureInfo.InvariantCulture)});break;
+                batch.Add(SwipeWords(flick,timed,duration,Native(at[0],shown.Width,width,"x1"),Native(at[1],shown.Height,height,"y1"),
+                    Native(at[2],shown.Width,width,"x2"),Native(at[3],shown.Height,height,"y2")));break;
             case "phoneport_type":batch.Add(new[]{"type",text});break;
             case "phoneport_key":batch.Add(new[]{"key",text});break;
             case "phoneport_home":batch.Add(new[]{"home"});break;

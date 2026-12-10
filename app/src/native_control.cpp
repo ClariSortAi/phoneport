@@ -76,6 +76,15 @@ struct NativeControl::Impl {
         const auto reason=WhyIgnored(focused,mirror,picture,state.ready);
         if(ignoredLog.ShouldLog(kind,reason,GetTickCount64()))LOGI("[INPUT] ignored: %s",IgnoredText(reason));
     }
+    // A scroll notch the full queue dropped: one line a second at most, with the count since the last line.
+    size_t scrollDrops=0; uint64_t scrollDropLoggedAt=0;
+    void NoteDroppedScroll() { // mutex held
+        ++scrollDrops;
+        const uint64_t now=GetTickCount64();
+        if(scrollDropLoggedAt && now-scrollDropLoggedAt<1000)return;
+        LOGI("[INPUT] %zu scroll notch(es) dropped: two scroll actions were already waiting",scrollDrops);
+        scrollDrops=0;scrollDropLoggedAt=now;
+    }
     void LogDiscarded(size_t count = 0) { // mutex held
         const size_t dropped = count ? count : queue.Size();
         if(dropped)LOGI("[INPUT] discarded %zu queued",dropped);
@@ -157,6 +166,8 @@ struct NativeControl::Impl {
             bool doPair,doDisconnect,doStop,quit,doReopen,doRefresh,doNotify;
             std::string doBind;
             std::optional<ControlAction> action;
+            // A popped text chunk can be notification text: zero it when this pass ends, however it ends.
+            struct TextWipe { std::optional<ControlAction>& a; ~TextWipe(){if(a)WipeQueuedText(a->text);} } textWipe{action};
             std::shared_ptr<NotificationStore> notifyWanted;
             AncsClient::LogFn notifyLogWanted;
             {
@@ -374,9 +385,11 @@ struct NativeControl::Impl {
                         }
                         continue;
                     }
-                    const auto command=*action;
-                    current->SetActionGuard([this,command]{return queue.Valid(command,GetTickCount64());});
-                    if(held && (command.kind==ControlKind::Text || command.kind==ControlKind::Key || command.kind==ControlKind::Home || command.kind==ControlKind::Secondary || command.kind==ControlKind::ScrollUp || command.kind==ControlKind::ScrollDown)) {current->Stop();held=false;}
+                    const ControlAction& command=*action;
+                    // The guard needs only the epoch and deadline: no copy of the text is kept.
+                    ControlAction guard{command.kind};guard.epoch=command.epoch;guard.deadline=command.deadline;
+                    current->SetActionGuard([this,guard]{return queue.Valid(guard,GetTickCount64());});
+                    if(held && (command.kind==ControlKind::Text || command.kind==ControlKind::Key || command.kind==ControlKind::Home || command.kind==ControlKind::Secondary || IsScroll(command.kind))) {current->Stop();held=false;}
                     current->EnableOneAction();
                     switch (command.kind) {
                     case ControlKind::Point:
@@ -394,11 +407,22 @@ struct NativeControl::Impl {
                         {const auto upNow=GetTickCount64();if(held && upNow<pressedAt+80)std::this_thread::sleep_for(std::chrono::milliseconds(pressedAt+80-upNow));}
                         if(command.x>=0 && command.y>=0){pointerX=command.x;pointerY=command.y;}
                         current->Pointer(pointerX,pointerY,false,false);held=false;LOGI("[CONTROL] Pointer released"); break;
-                    case ControlKind::ScrollUp: case ControlKind::ScrollDown: {
-                        // Keep the whole swipe off the top and bottom edges, which iOS reserves for
-                        // Notification Center and Home; an unclamped start could also reverse direction.
-                        const int start=std::clamp(command.y,8000,24767);
-                        current->Swipe(command.x,start,command.x,start+(command.kind==ControlKind::ScrollUp?7000:-7000)); break;
+                    case ControlKind::ScrollUp: case ControlKind::ScrollDown:
+                    case ControlKind::ScrollLeft: case ControlKind::ScrollRight: {
+                        // Wheel and pan ticks at the pointer: no press, so the screen edges are safe.
+                        // Joined notches go one by one, each its own hover and ticks, as single notches do.
+                        const auto ticks=TicksFor(command.kind);
+                        for(int i=0;i<command.notches;++i){
+                            if(i>0){
+                                if(!queue.Valid(guard,GetTickCount64())){
+                                    LOGI("[CONTROL] scroll stopped after %d of %d notches: control left the picture or the action expired",i,command.notches);
+                                    break;
+                                }
+                                current->EnableOneAction();
+                            }
+                            current->Wheel(command.x,command.y,ticks.wheel,ticks.pan,ticks.count);
+                        }
+                        break;
                     }
                     case ControlKind::Text: current->Type(command.text,false); break;
                     case ControlKind::Key: current->PressKey(command.key,command.modifiers,false); break;
@@ -505,7 +529,9 @@ void NativeControl::Invalidate(){
 void NativeControl::Submit(ControlKind kind,int x,int y,unsigned char key,unsigned char modifiers){
     bool failed;
     {std::lock_guard<std::mutex> lock(impl_->mutex);if(!impl_->queue.Armed()){impl_->NoteIgnored(kind);return;}
+      const size_t droppedBefore=impl_->queue.DroppedScrolls();
       failed=!impl_->queue.Push({kind,x,y,key,modifiers},GetTickCount64());
+      if(!failed && impl_->queue.DroppedScrolls()!=droppedBefore)impl_->NoteDroppedScroll();
       if(failed){
         impl_->DropInput(impl_->queue.LastDiscarded());impl_->focused=false;
         impl_->state.message="Input stopped: queue capacity exceeded. Remaining input was discarded.";
