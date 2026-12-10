@@ -437,7 +437,10 @@ void Worker::Handle(const InItem& item) {
     const uint64_t now = GetTickCount64();
     switch (item.kind) {
     case InKind::NotificationSource: {
-        if (phase_ != Phase::Open) return;
+        // An event that was already on its way when a re-subscribe unsubscribed (and input then
+        // paused that re-subscribe) must not end the schedule: the phone would stay unsubscribed
+        // while the state said active. It is dropped; the phone replays it on the new subscription.
+        if (phase_ != Phase::Open || !nsSubscribed_ || !dsSubscribed_) return;
         const unsigned attempts = session_.Resubscribe().Attempts();
         const auto result = session_.OnNotificationSource(item.bytes.data(), item.bytes.size(), now);
         if (result.first) {
@@ -448,7 +451,7 @@ void Worker::Handle(const InItem& item) {
         return;
     }
     case InKind::DataSource:
-        if (phase_ == Phase::Open) session_.OnDataSource(item.bytes.data(), item.bytes.size(), now);
+        if (phase_ == Phase::Open && dsSubscribed_) session_.OnDataSource(item.bytes.data(), item.bytes.size(), now);
         return;
     case InKind::Link:
         if (device_ && !Connected()) LinkDropped();
@@ -635,7 +638,8 @@ void Worker::OpenLink() {
     if (!cp_) cp_ = FindCharacteristic(kControlPoint, "Control Point lookup");
     if (!ds_) ds_ = FindCharacteristic(kDataSource, "Data Source lookup");
     try {
-        pdu_ = service_.Session().MaxPduSize();  // read only; MaintainConnection is never touched
+        const auto session = service_.Session();  // read only; MaintainConnection is never touched
+        pdu_ = session ? session.MaxPduSize() : 0;
     } catch (hresult_error const& e) {
         pdu_ = 0;
         s_.Log("W", Prefix() + "pdu size unreadable (hr=" + Hex32(static_cast<uint32_t>(e.code())) + ")");

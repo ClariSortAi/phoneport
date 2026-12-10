@@ -343,6 +343,7 @@ struct App {
     int openAppStep = 0;                      // 0 = idle; else the next step of opening an app on the phone
     int openAppPolls = 0;                     // polls so far while that step waited for idle input
     std::string openAppText;                  // the app's name as keystrokes, for that sequence
+    std::string openAppBound;                 // the phone that sequence was started for
     bool sideWidened = false;                // the window grew for the side column and has not given it back
 
     // --selftest options
@@ -917,6 +918,8 @@ void SetNotifyPanelOpen(App& app, bool open);
 // Starts and stops the reader, its store and the local pipe as the two switches and the licence
 // ask: the store and reader need Show iPhone notifications and a licence that allows control; the
 // pipe also needs Let agents read notifications. A store that goes away is wiped first.
+void StopOpenApp(App& app);
+
 void ApplyNotifications(App& app) {
     const bool wasSide = SideOpen(app);
     const bool selfTest = app.selfTestNotificationsGiven;
@@ -929,6 +932,7 @@ void ApplyNotifications(App& app) {
         LOGI("[NOTIFY] agents can no longer read notifications: the pipe is removed");
     }
     if (!show && app.notifyStore) {
+        StopOpenApp(app);  // no notifications: nothing from the panel is still typed on the phone
         if (!selfTest) {
             app.control.ShowNotifications(nullptr);
         }
@@ -3023,6 +3027,7 @@ void StopOpenApp(App& app) {
     app.openAppStep = 0;
     app.openAppPolls = 0;
     notify::WipeText(app.openAppText);
+    app.openAppBound.clear();
 }
 
 void StartOpenApp(App& app) {
@@ -3033,9 +3038,12 @@ void StartOpenApp(App& app) {
     }
     std::wstring normalized = NormalizeNfc(name);
     WipeWideText(name);
+    // A name is one line of Search text. A tab or a line break in it would press Tab or Return
+    // on the phone in the middle of the name, so such a name is refused.
+    const bool control = std::any_of(normalized.begin(), normalized.end(), [](wchar_t ch) { return ch < 0x20 || ch == 0x7F; });
     auto typed = TypableText(normalized);
     WipeWideText(normalized);
-    if (typed.tooLong || !typed.Ok()) {
+    if (control || typed.tooLong || !typed.Ok()) {
         notify::WipeText(typed.text);
         app.control.NotifyInputError("This app's name has characters PhonePort cannot type. Open it on the phone picture.");
         return;
@@ -3052,6 +3060,7 @@ void StartOpenApp(App& app) {
     }
     LOGI("[NOTIFY] opening an app on the iPhone from the panel (name not logged)");
     app.openAppText = std::move(typed.text);
+    app.openAppBound = app.control.State().bound;
     app.control.Submit(ControlKind::Home);
     app.openAppStep = 1;
     SetTimer(app.window, kOpenAppTimer, kOpenAppSearchMs, nullptr);
@@ -3062,12 +3071,16 @@ void OnOpenAppTimer(App& app) {
     if (app.openAppStep == 0) {
         return;
     }
-    if (!app.control.State().focused) {
-        LOGI("[NOTIFY] opening an app stopped at step %d: control left the picture", app.openAppStep);
+    const NativeControlState state = app.control.State();
+    // The rest of the sequence goes only to the phone it was started for, while control is on
+    // and notifications are still shown.
+    if (!state.focused || state.bound != app.openAppBound || !app.notifyStore) {
+        LOGI("[NOTIFY] opening an app stopped at step %d: control left the picture, the phone changed or notifications are off",
+             app.openAppStep);
         StopOpenApp(app);
         return;
     }
-    if (app.control.State().busy) {
+    if (state.busy) {
         if (++app.openAppPolls > kOpenAppMaxPolls) {
             LOGI("[NOTIFY] opening an app stopped at step %d: input was still being sent after 15 s", app.openAppStep);
             StopOpenApp(app);
@@ -4586,6 +4599,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
                 LOGI("[CONTROL] the person is using the PhonePort window; agent wait %d s", app.settings.agentWaitSeconds);
             }
             app.personInputTick = now;
+            // The person's own click or key takes over: the rest of an "Open app" sequence is dropped.
+            if (app.openAppStep != 0 && message.message != WM_MOUSEMOVE) {
+                LOGI("[NOTIFY] opening an app stopped at step %d: the person used the PhonePort window", app.openAppStep);
+                StopOpenApp(app);
+            }
         }
         // F8, F9 and F11 work wherever the keyboard is, including on the phone picture.
         if (app.accelerators && TranslateAcceleratorW(app.window, app.accelerators, &message)) {
