@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.0 (not released)
+## 1.1.0 (2026-12-11)
 
 Run on 2026-12-09 on an iPhone 11 with a standalone test program, not with PhonePort itself, while PhonePort held the phone's Bluetooth control link. Seen there: the iPhone lists its notification service on the pairing PhonePort already uses, and phone control did not drop while the test program read it. The iPhone showed the prompt "Allow [PC name] to Receive Your iPhone Notifications?" after the test program subscribed, and Allow was tapped on it. A subscription made before Allow delivered no notifications, not even after Allow. A new subscription made after Allow delivered the notifications that were already on the phone. For six of those, the app, title and text were read.
 
