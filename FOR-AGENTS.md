@@ -210,6 +210,7 @@ An idle screen can exceed the normal one-second image limit. `iosctl --pid PID '
 |---|---|
 | Store page does not open | Open https://apps.microsoft.com/detail/9N62X9J9KVT8 in a browser and install from there |
 | `phoneport` or `iosctl` not found after install | Open a new terminal; then check that both are on in Settings > Apps > Advanced app settings > App execution aliases |
+| The `phoneport_` tools vanish, or the MCP server exited with code 0 after a PhonePort update | The server closes by itself when a Store update waits and it is idle (from 1.1.1). Tell the user. Reconnect it: run `/mcp` in interactive Claude Code, or call a tool again in `claude -p`. Other hosts restart an MCP server their own way. Run `iosctl --doctor`, then observe again before input. See [the iosctl guide](app/tools/iosctl/README.md#updates) |
 | Trial ended panel, or `license` is `trial_ended` | Stop sending input. Tell the user what the tool's `next` says. The user buys PhonePort from the panel or Help > Buy PhonePort…; mirroring resumes without a restart. While PhonePort runs as administrator the Buy item is hidden: the user starts PhonePort without administrator rights first |
 | Receiver missing from Screen Mirroring | Check the network type (Private), VPN/guest isolation and that the phone is on the same network |
 | Adapter cannot act as a keyboard and mouse | Check adapter/driver support for the BLE peripheral role |

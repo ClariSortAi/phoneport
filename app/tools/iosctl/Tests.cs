@@ -128,6 +128,174 @@ static class Tests {
         Reject(()=>new Plan(new List<string[]>{new string[0]}),"empty word list");
         Reject(()=>new Plan(new List<string[]>{new[]{"wait","10"},new[]{"wake"}}),"batch rules apply to a batch built from words");
     }
+    // Standard input for Serve that stays open until End: ReadLine blocks like a quiet client's pipe.
+    sealed class Feed : TextReader {
+        readonly System.Collections.Concurrent.BlockingCollection<string> lines=new System.Collections.Concurrent.BlockingCollection<string>();
+        internal void Add(string line) { lines.Add(line); }
+        internal void End() { lines.CompleteAdding(); }
+        internal int Count { get { return lines.Count; } }
+        public override string ReadLine() { string line;return lines.TryTake(out line,Timeout.Infinite)?line:null; }
+    }
+    // Standard output whose reader has gone away.
+    sealed class ClosedOutput : StringWriter {
+        public override void WriteLine(string value) { throw new IOException("the self-test's client closed its end"); }
+    }
+    // Serve on its own thread, with standard error caught. Returns the thread; code[0] is the exit code.
+    static Thread Serving(McpServer server,Feed feed,StringWriter output,int[] code) {
+        code[0]=-1;
+        var thread=new Thread(()=>{code[0]=server.Serve(feed,output);});
+        thread.IsBackground=true;thread.Start();
+        return thread;
+    }
+    static int Count(string text,string part) {
+        int found=0;
+        for(int at=text.IndexOf(part,StringComparison.Ordinal);at>=0;at=text.IndexOf(part,at+part.Length,StringComparison.Ordinal))found++;
+        return found;
+    }
+    // An idle MCP server steps aside for a waiting Store update, and only then.
+    static void UpdateChecks() {
+        int allowed=0;
+        foreach(bool pending in new[]{false,true})foreach(bool running in new[]{false,true})foreach(bool queued in new[]{false,true})foreach(bool receiver in new[]{false,true})
+            if(UpdateWatch.ShouldStepAside(pending,running,queued,receiver))allowed++;
+        Check(allowed==1 && UpdateWatch.ShouldStepAside(true,false,false,false),"the server steps aside only when an update waits, nothing runs or waits, and no receiver from this install is open");
+        if(UpdateWatch.PackageFullName()==null) {
+            UpdateWatch.Start();
+            Check(!UpdateWatch.Tried && !UpdateWatch.Watching && !UpdateWatch.Pending && UpdateWatch.Reason==null,"without package identity the update watch does nothing and never touches the package catalog");
+            Exception refused=null;
+            try { PackageEvents.Open(); }
+            catch(Exception e) { refused=e; }
+            Check(!(refused is TypeLoadException || refused is FileNotFoundException || refused is FileLoadException || refused is BadImageFormatException || refused is MissingMethodException),
+                "the Windows Runtime package catalog loads in this build");
+        }
+        TextWriter savedError=Console.Error;
+        int[] code=new int[1];
+        try {
+            // (b) Pending, idle, no receiver: one line on standard error, nothing on standard output, exit 0.
+            {var errors=new StringWriter();Console.SetError(TextWriter.Synchronized(errors));
+             var server=new McpServer(0,false,1280){PollMs=40};int asked=0;
+             server.UpdatePending=()=>true;server.OwnReceiverRunning=()=>{Interlocked.Increment(ref asked);return false;};
+             var feed=new Feed();var output=new StringWriter{NewLine="\n"};
+             var thread=Serving(server,feed,output,code);
+             bool ended=thread.Join(1000);feed.End();
+             Check(ended && code[0]==0 && Count(errors.ToString(),McpServer.StepAsideLine)==1 && output.ToString().Length==0 && asked==1,
+                 "an idle server with an update waiting writes one line to standard error and exits 0");}
+            // (c) A receiver from this install keeps the server open until it closes. While it runs
+            // the check waits ReceiverRecheckMs between process listings, not PollMs.
+            {var errors=new StringWriter();Console.SetError(TextWriter.Synchronized(errors));
+             var server=new McpServer(0,false,1280){PollMs=40,ReceiverRecheckMs=100};int asked=0;bool[] receiver={true};
+             server.UpdatePending=()=>true;server.OwnReceiverRunning=()=>{Interlocked.Increment(ref asked);return Volatile.Read(ref receiver[0]);};
+             var feed=new Feed();var output=new StringWriter{NewLine="\n"};
+             var thread=Serving(server,feed,output,code);
+             bool stayed=!thread.Join(300);int askedWhileOpen=Volatile.Read(ref asked);
+             Volatile.Write(ref receiver[0],false);
+             bool ended=thread.Join(1000);feed.End();
+             Check(stayed && askedWhileOpen>=2 && Count(errors.ToString(),McpServer.StepAsideLine)==1,"the server stays while a receiver from this install runs");
+             Check(askedWhileOpen<=4,"while that receiver runs the server lists processes at most every ReceiverRecheckMs");
+             Check(ended && code[0]==0 && output.ToString().Length==0,"the server steps aside once that receiver has closed");}
+            // A receiver check that fails counts as a receiver: the server stays until its input closes.
+            {var errors=new StringWriter();Console.SetError(TextWriter.Synchronized(errors));
+             var server=new McpServer(0,false,1280){PollMs=40};
+             server.UpdatePending=()=>true;server.OwnReceiverRunning=()=>{throw new InvalidOperationException("the self-test's receiver check fails");};
+             var feed=new Feed();var output=new StringWriter{NewLine="\n"};
+             var thread=Serving(server,feed,output,code);
+             bool stayed=!thread.Join(150);feed.End();
+             Check(stayed && thread.Join(1000) && code[0]==0 && Count(errors.ToString(),McpServer.StepAsideLine)==0,"a failed receiver check keeps the server open");}
+            // (d) A request being handled when the update arrives is answered, and so is the one
+            // queued behind it, before Serve returns.
+            {var errors=new StringWriter();Console.SetError(TextWriter.Synchronized(errors));
+             var server=new McpServer(0,false,1280){PollMs=40};bool[] pending={false};
+             var feed=new Feed();var output=new StringWriter{NewLine="\n"};
+             server.UpdatePending=()=>Volatile.Read(ref pending[0]);server.OwnReceiverRunning=()=>false;
+             var next=new ManualResetEventSlim();
+             // The reader has counted request 22 as arriving once this runs: from then on it waits.
+             server.BeforeQueue=line=>{if(line.IndexOf("\"id\":22",StringComparison.Ordinal)>=0)next.Set();};
+             server.Resolve=()=>{
+                 // Hold the request until the reader has request 22, then let the update arrive.
+                 next.Wait(1000);Volatile.Write(ref pending[0],true);
+                 throw new InvalidOperationException("the self-test has no receiver");
+             };
+             feed.Add("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"phoneport_screenshot\",\"arguments\":{}}}");
+             feed.Add("{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"ping\"}");
+             var thread=Serving(server,feed,output,code);
+             bool ended=thread.Join(2000);feed.End();
+             string[] replies=output.ToString().Split(new[]{'\n'},StringSplitOptions.RemoveEmptyEntries);
+             bool answered=replies.Length==2;
+             if(answered) {
+                 var first=(Dictionary<string,object>)McpServer.Json.DeserializeObject(replies[0]);
+                 var second=(Dictionary<string,object>)McpServer.Json.DeserializeObject(replies[1]);
+                 answered=Convert.ToInt32(first["id"])==21 && first.ContainsKey("result") && (bool)Member(first,"result")["isError"]
+                     && Convert.ToInt32(second["id"])==22 && second.ContainsKey("result");
+             }
+             Check(ended && code[0]==0 && answered && Count(errors.ToString(),McpServer.StepAsideLine)==1,
+                 "a request in flight when an update arrives gets its whole reply, the request queued behind it is answered, then the server steps aside");}
+            // (e) No update: the server answers as before, never asks about receivers, and ends only
+            // when its input closes.
+            {var errors=new StringWriter();Console.SetError(TextWriter.Synchronized(errors));
+             var server=new McpServer(0,false,1280){PollMs=40};int asked=0;
+             server.UpdatePending=()=>false;server.OwnReceiverRunning=()=>{Interlocked.Increment(ref asked);return false;};
+             var feed=new Feed();var output=new StringWriter{NewLine="\n"};
+             feed.Add("{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"ping\"}");
+             var thread=Serving(server,feed,output,code);
+             bool stayed=!thread.Join(300);
+             feed.End();
+             bool ended=thread.Join(1000);
+             Check(stayed && ended && code[0]==0 && asked==0 && output.ToString()=="{\"jsonrpc\":\"2.0\",\"id\":31,\"result\":{}}\n"
+                 && Count(errors.ToString(),McpServer.StepAsideLine)==0,"with no update waiting the server answers as before and ends only when its input closes");}
+            // A line read but not yet queued counts as waiting: the server does not step aside
+            // until it is answered.
+            {var errors=new StringWriter();Console.SetError(TextWriter.Synchronized(errors));
+             var server=new McpServer(0,false,1280){PollMs=40};bool[] pending={false};
+             var held=new ManualResetEventSlim();var release=new ManualResetEventSlim();
+             server.UpdatePending=()=>Volatile.Read(ref pending[0]);server.OwnReceiverRunning=()=>false;
+             server.BeforeQueue=line=>{held.Set();release.Wait(1000);};
+             var feed=new Feed();var output=new StringWriter{NewLine="\n"};
+             feed.Add("{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"ping\"}");
+             var thread=Serving(server,feed,output,code);
+             held.Wait(1000);Volatile.Write(ref pending[0],true);
+             bool stayed=!thread.Join(200);
+             release.Set();
+             bool ended=thread.Join(1000);feed.End();
+             Check(stayed && ended && code[0]==0 && output.ToString()=="{\"jsonrpc\":\"2.0\",\"id\":51,\"result\":{}}\n"
+                 && Count(errors.ToString(),McpServer.StepAsideLine)==1,"a line on its way into the queue is answered before the server steps aside");}
+            // Part of a line read from the input counts as waiting: the server does not step aside
+            // with a request cut off halfway.
+            {var errors=new StringWriter();Console.SetError(TextWriter.Synchronized(errors));
+             var server=new McpServer(0,false,1280){PollMs=40};bool[] pending={false};
+             server.UpdatePending=()=>Volatile.Read(ref pending[0]);server.OwnReceiverRunning=()=>false;
+             var output=new StringWriter{NewLine="\n"};
+             using(var client=new AnonymousPipeServerStream(PipeDirection.Out)) {
+                 var watch=new InputWatch(new AnonymousPipeClientStream(PipeDirection.In,client.ClientSafePipeHandle));
+                 var input=new StreamReader(watch,new UTF8Encoding(false));
+                 byte[] first=Encoding.UTF8.GetBytes("{\"jsonrpc\":\"2.0\",\"id\":41,");
+                 client.Write(first,0,first.Length);client.Flush();
+                 code[0]=-1;
+                 var thread=new Thread(()=>{code[0]=server.Serve(input,output);});
+                 thread.IsBackground=true;thread.Start();
+                 var clock=Stopwatch.StartNew();
+                 while(!watch.Receiving && clock.ElapsedMilliseconds<1000)Thread.Sleep(5);
+                 bool partial=watch.Receiving;
+                 Volatile.Write(ref pending[0],true);
+                 bool stayed=!thread.Join(200);
+                 byte[] rest=Encoding.UTF8.GetBytes("\"method\":\"ping\"}\n");
+                 client.Write(rest,0,rest.Length);client.Flush();
+                 bool ended=thread.Join(1000);
+                 Check(partial && stayed && ended && code[0]==0 && output.ToString()=="{\"jsonrpc\":\"2.0\",\"id\":41,\"result\":{}}\n"
+                     && Count(errors.ToString(),McpServer.StepAsideLine)==1,"part of a request line keeps the server open until the line is whole and answered");
+             }}
+            // The client closing standard output still ends Serve with 0.
+            {var errors=new StringWriter();Console.SetError(TextWriter.Synchronized(errors));
+             var server=new McpServer(0,false,1280){PollMs=40};
+             server.UpdatePending=()=>false;server.OwnReceiverRunning=()=>false;
+             var feed=new Feed();
+             feed.Add("{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"ping\"}");
+             code[0]=-1;
+             var thread=new Thread(()=>{code[0]=server.Serve(feed,new ClosedOutput());});
+             thread.IsBackground=true;thread.Start();
+             bool ended=thread.Join(1000);feed.End();
+             Check(ended && code[0]==0 && Count(errors.ToString(),McpServer.StepAsideLine)==0,"a reply the client can no longer read ends the server with 0, as before");}
+        }
+        finally { Console.SetError(savedError); }
+    }
     // Flicks and pages as wheel notches (receiver 1.1.0 and later): the arithmetic, the signs and
     // when the old drag goes instead. Sends nothing.
     static void WheelChecks() {
@@ -474,7 +642,7 @@ static class Tests {
         }
         Reject(()=>Frames.Decode(new byte[2],2,2),"truncated PPM");
         PipeRoundTrip(false);PipeRoundTrip(true);PipeRoundTrip(false,true);PipeRoundTrip(false,false,true);PipeRoundTrip(false,true,false,true);
-        McpChecks();PipeRoundTrip(false,true,false,false,true);
+        McpChecks();UpdateChecks();PipeRoundTrip(false,true,false,false,true);
         Notifications.SelfTest(Check);
         Program.Output(new{status="passed",checks=count,desktop_input=false,bluetooth=false});return 0;
     }

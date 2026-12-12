@@ -102,6 +102,29 @@ Agent runbook for the Store package: assets, packaging, local registration, the 
 - Registry: every HKCU write from the package, even into a key that exists outside, is private to the package and removed on uninstall ([Understanding how packaged desktop apps run](https://learn.microsoft.com/windows/msix/desktop/desktop-to-uwp-behind-the-scenes)).
 - Bluetooth: `GattServiceProvider.CreateAsync` succeeds with package identity. Advertising a random 128-bit service ended `Aborted`, both packaged and unpackaged, so packaging is not the cause. The real receiver advertises 16-bit services and reaches `Started` on the same adapter. Confirm on-device with the packaged receiver.
 
+## Updates while iosctl is running
+
+The failure: Windows will not register a new version of a package while any program of it runs. Seen on 2026-12-12 with a copy installed from the Store: while agent hosts kept `iosctl --mcp` running, a Store update staged the new version and then failed to register it with error 0x80073D02. The event log `Microsoft-Windows-AppXDeploymentServer/Operational` showed it: event 638 named `iosctl` as the running app, and events 419 and 404 carried the error.
+
+Since 1.1.1 the MCP server steps aside. `app/tools/iosctl/UpdateWatch.cs` opens `PackageCatalog.OpenForCurrentPackage()` and subscribes to `PackageStaging` and `PackageUpdating`. Any event that names a package full name other than the running one marks an update as waiting. The Serve loop in `app/tools/iosctl/Mcp.cs` then ends, with exit code 0, once no request runs, queues or is half read, and no PhonePort receiver (`PhonePort.exe`) runs from the same folder. Only a process with package identity does this. Users and hosts see the behavior described in [the iosctl guide](../../tools/iosctl/README.md#updates).
+
+Events seen on 2026-12-12 in a console process of a locally registered test package:
+
+- An update of a running package reports `PackageUpdating` with the running version as the source and the new version as the target.
+- When Windows refuses (0x80073D02), a second, complete event follows with source and target swapped and the error code set. Either way one of the two names is another version, which is the test the code uses.
+- Expected, not seen: the Store raises `PackageStaging` while it stages a new version, first progress events, then a complete one. No Store update has been watched from inside a process yet, so the staging handling is untested against one. A staging event with an error takes back the waiting state, but only when nothing later was seen.
+
+Try it with a development package, never the Store identity. It needs Developer Mode, and `build.ps1` must have produced `PhonePort.exe` and `iosctl.exe` of the same version:
+
+1. Build a layout for the current version with the default development identity: `./app/scripts/package-msix.ps1 -AllowZeroMajor -OutDir app\dist\upd-a -Register`.
+2. Start `iosctl --mcp` from that package (the `iosctl.exe` alias that the package adds) and keep its standard input open, for example from a script that writes nothing and does not close the pipe. Make sure no PhonePort receiver from the package is running: a running receiver keeps the server open on purpose.
+3. Build and register a higher version of the same identity: `./app/scripts/package-msix.ps1 -AllowZeroMajor -Version <higher x.y.z.0> -OutDir app\dist\upd-b -Register`.
+4. Expect one failed registration, because the server still runs. Expect the server to log "a PhonePort update is waiting (updating)", then the step-aside line, and exit with code 0. On 2026-12-12 that took under 2 seconds.
+5. Run the registration of step 3 again. It now succeeds.
+6. Remove the test with `./app/scripts/package-msix.ps1 -Unregister`, then delete the two layout folders.
+
+Never register a package with the real Store identity on a development PC. The Store install owns it.
+
 ## Known limits
 
 - Inbound reachability from another LAN device is not tested. Local connections bypass Windows Firewall filtering.

@@ -20,6 +20,33 @@ sealed class McpError : Exception {
     internal McpError(int code,string message):base(message) { Code=code; }
 }
 
+// Standard input as Serve reads it, passed through unchanged. Receiving is true from the moment a
+// read returns bytes until the reader asks for more with no part of a line left over (the last byte
+// it got was a line feed). Serve does not step aside for an update while it is true, so a request
+// line is never cut off halfway. Bytes the client has not written yet cannot be seen.
+sealed class InputWatch : Stream {
+    readonly Stream inner;
+    volatile bool receiving;
+    bool lineEnded=true;
+    internal InputWatch(Stream inner) { this.inner=inner; }
+    internal bool Receiving { get { return receiving; } }
+    public override int Read(byte[] buffer,int offset,int count) {
+        receiving=!lineEnded;
+        int read=inner.Read(buffer,offset,count);
+        if(read>0) { lineEnded=buffer[offset+read-1]==(byte)'\n';receiving=true; }
+        return read;
+    }
+    public override bool CanRead { get { return true; } }
+    public override bool CanSeek { get { return false; } }
+    public override bool CanWrite { get { return false; } }
+    public override long Length { get { throw new NotSupportedException(); } }
+    public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+    public override void Flush() { }
+    public override long Seek(long offset,SeekOrigin origin) { throw new NotSupportedException(); }
+    public override void SetLength(long value) { throw new NotSupportedException(); }
+    public override void Write(byte[] buffer,int offset,int count) { throw new NotSupportedException(); }
+}
+
 sealed class McpServer {
     // Answered when the client asks for a protocol version this server does not know.
     internal const string Fallback="2025-06-18";
@@ -74,11 +101,28 @@ sealed class McpServer {
     // phoneport_notifications picks its receiver among those of this Windows session only.
     internal Func<int> ResolveNotifications;
 
+    // Whether a PhonePort update is waiting, and whether a receiver from this install is open.
+    // The self-test replaces them to drive Serve without a package.
+    internal Func<bool> UpdatePending;
+    internal Func<bool> OwnReceiverRunning;
+    // How often an idle Serve wakes to ask whether it should step aside for an update.
+    internal int PollMs=500;
+    // After the receiver check finds a receiver from this install (or fails), it waits this long
+    // before it lists processes again: the update cannot install while that window is open.
+    internal int ReceiverRecheckMs=5000;
+    // Called by the reader thread for each line after it counts as arriving and before it is
+    // queued. The self-test holds a line there; null otherwise.
+    internal Action<string> BeforeQueue;
+    bool receiverCheckFailed;
+    internal const string StepAsideLine="phoneport mcp: a PhonePort update is waiting. This server is idle, so it is closing to let Windows install it. Reconnect the PhonePort server in your agent host if it does not restart by itself.";
+
     internal McpServer(int pid,bool keep,int side,bool front=false,bool notes=false) {
         fixedPid=pid;keepFocus=keep;maxSide=side;foreground=front;
         notifications=notes || Notifications.ListedByDefault;
         Resolve=()=>Doctor.Select(Receivers(),fixedPid);
         ResolveNotifications=()=>Doctor.Select(Notifications.Receivers(),fixedPid);
+        UpdatePending=()=>UpdateWatch.Pending;
+        OwnReceiverRunning=UpdateWatch.OwnReceiverRunning;
     }
 
     // The request being handled, so that a cancellation from the client can end a long wait.
@@ -176,7 +220,7 @@ sealed class McpServer {
     static string Version() { return FileVersionInfo.GetVersionInfo(typeof(McpServer).Assembly.Location).ProductVersion; }
     // Set by the self-test, which provokes refusals on purpose.
     internal static bool Quiet;
-    static void Log(string message) { if(!Quiet)Console.Error.WriteLine("phoneport mcp: "+message); }
+    internal static void Log(string message) { if(!Quiet)Console.Error.WriteLine("phoneport mcp: "+message); }
 
     internal static int Run(string[] args) {
         int pid=0,side=1280;bool keep=false,front=false,notes=false;
@@ -192,11 +236,12 @@ sealed class McpServer {
         var server=new McpServer(pid,keep,side,front,notes);
         // Standard output carries protocol messages only, one JSON object per line, UTF-8.
         // Anything else this process prints goes to standard error.
-        var input=new StreamReader(Console.OpenStandardInput(),new UTF8Encoding(false));
+        var input=new StreamReader(new InputWatch(Console.OpenStandardInput()),new UTF8Encoding(false));
         var output=new StreamWriter(Console.OpenStandardOutput(),new UTF8Encoding(false));
         output.NewLine="\n";output.AutoFlush=true;
         Console.SetOut(Console.Error);
         Log("server "+Version()+" ready on standard input and output; "+(front?"foreground":"background")+" input"+(server.notifications?"; phoneport_notifications listed":""));
+        UpdateWatch.Start();
         return server.Serve(input,output);
     }
     // Reads requests from input and writes one reply line each to output. The self-test runs it
@@ -209,22 +254,67 @@ sealed class McpServer {
         var lines=new System.Collections.Concurrent.BlockingCollection<string>();
         queuedRequest=()=>lines.ToArray().Any(queued=>{object id;bool ping;return Request(queued,out id,out ping);});
         Exception ended=null;
+        // Lines read but not yet queued: a line on its way into the queue counts as waiting.
+        int arriving=0;
+        // Bytes the reader has taken from the input but not yet turned into queued lines (part of
+        // a line, or lines still in the reader's buffer) also count as waiting.
+        var reading=input as StreamReader;
+        var watch=reading==null?null:reading.BaseStream as InputWatch;
+        Func<bool> waiting=()=>lines.Count>0 || Volatile.Read(ref arriving)>0 || (watch!=null && watch.Receiving);
         var reader=new Thread(()=>{
             try {
                 for(;;) {
                     string line=input.ReadLine();
                     if(line==null)break;
-                    string problem=Watch(line);
-                    if(problem!=null && !Quiet)errors.WriteLine("phoneport mcp: "+problem);
-                    string now=Arrive(line,lines.Add);
-                    if(now!=null)lock(output)output.WriteLine(now);
+                    Interlocked.Increment(ref arriving);
+                    try {
+                        if(BeforeQueue!=null)BeforeQueue(line);
+                        string problem=Watch(line);
+                        if(problem!=null && !Quiet)errors.WriteLine("phoneport mcp: "+problem);
+                        string now=Arrive(line,lines.Add);
+                        if(now!=null)lock(output)output.WriteLine(now);
+                    }
+                    finally { Interlocked.Decrement(ref arriving); }
                 }
             }
             catch(Exception e) { ended=e; }
             finally { lines.CompleteAdding(); }
         });
         reader.IsBackground=true;reader.Start();
-        foreach(string line in lines.GetConsumingEnumerable()) {
+        // Set while a receiver from this install was seen: the next receiver check waits until
+        // receiverNext (Environment.TickCount).
+        bool receiverSeen=false;int receiverNext=0;
+        for(;;) {
+            string line;
+            // Wake about twice a second while idle. A line in the queue is taken at once.
+            if(!lines.TryTake(out line,PollMs)) {
+                if(lines.IsCompleted)break; // the input closed and every line was handled
+                // Nothing arrived for a whole interval and nothing runs. Ask about the receiver
+                // only while an update is pending.
+                if(!UpdatePending())continue;
+                // Requests run on this thread, so none runs here; kept as a guard.
+                bool busy;lock(requestGate)busy=running!=null;
+                if(busy || waiting())continue;
+                bool receiver;
+                if(receiverSeen && unchecked(Environment.TickCount-receiverNext)<0)receiver=true;
+                else {
+                    try { receiver=OwnReceiverRunning(); }
+                    catch(Exception e) {
+                        // Unsure counts as running: stay open. Said once.
+                        if(!receiverCheckFailed) { receiverCheckFailed=true;Log("the PhonePort window check failed ("+e.GetType().Name+"); this server stays open"); }
+                        receiver=true;
+                    }
+                    receiverSeen=receiver;
+                    if(receiver)receiverNext=unchecked(Environment.TickCount+ReceiverRecheckMs);
+                }
+                if(!UpdateWatch.ShouldStepAside(true,busy,waiting(),receiver))continue;
+                // Every reply has been written. Standard output gets nothing more.
+                errors.WriteLine(StepAsideLine);
+                // A line that came in while that line was written is served first; the server
+                // steps aside at the next idle point instead.
+                if(waiting())continue;
+                return 0;
+            }
             if(line.Trim().Length==0)continue;
             string reply=Handle(line);
             if(reply==null)continue;

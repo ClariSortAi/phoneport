@@ -12,6 +12,20 @@ $versionSource = Join-Path $OutDir 'iosctl-version.cs'
 @("[assembly:System.Reflection.AssemblyVersion(`"$version.0`")]", "[assembly:System.Reflection.AssemblyFileVersion(`"$version.0`")]", "[assembly:System.Reflection.AssemblyInformationalVersion(`"$version$suffix`")]") |
     Set-Content -LiteralPath $versionSource -Encoding utf8
 $sources = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.cs' | Select-Object -ExpandProperty FullName)
-& $compiler /nologo /optimize /platform:x64 /codepage:65001 /warnaserror /target:exe "/out:$output" "/win32manifest:$PSScriptRoot\iosctl.manifest" /r:System.Drawing.dll /r:System.Web.Extensions.dll $sources $versionSource
+# UpdateWatch.cs uses Windows.ApplicationModel.PackageCatalog. These files are part of Windows
+# itself; no Windows SDK is needed.
+$framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
+$winRuntime = @(
+    (Join-Path $env:WINDIR 'System32\WinMetadata\Windows.ApplicationModel.winmd'),
+    (Join-Path $env:WINDIR 'System32\WinMetadata\Windows.Foundation.winmd'),
+    (Join-Path $framework 'System.Runtime.WindowsRuntime.dll'),
+    (Join-Path $framework 'System.Runtime.dll'),
+    (Join-Path $framework 'System.Runtime.InteropServices.WindowsRuntime.dll')
+)
+foreach ($reference in $winRuntime) {
+    if (-not (Test-Path -LiteralPath $reference)) { throw "Windows Runtime reference not found: $reference" }
+}
+$references = @($winRuntime | ForEach-Object { "/r:$_" })
+& $compiler /nologo /optimize /platform:x64 /codepage:65001 /warnaserror /target:exe "/out:$output" "/win32manifest:$PSScriptRoot\iosctl.manifest" /r:System.Drawing.dll /r:System.Web.Extensions.dll $references $sources $versionSource
 if ($LASTEXITCODE -ne 0) { throw 'iosctl build failed.' }
 Write-Host "Built $output"

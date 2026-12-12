@@ -139,6 +139,7 @@ From 1.1.0 an agent can read the iPhone's notifications as text. Use this only w
 | `license` is `trial_ended`, or PhonePort shows "Your free trial has ended" | Mirroring and control are off until PhonePort is bought. Stop sending input and tell the user what the tool's `next` says. Do not retry. |
 | Status bar says `Phone connected. Open the agent quick start.` | A one-time line from 1.0.5, shown for 20 seconds after the phone's first control from this PC. It is a link to the support page and opens only when clicked. It does not report the current control state; check readiness as usual. |
 | No desktop-input tool is available | State that observation works but GUI input is unavailable in this Claude session. Do not claim a phone or BLE failure. |
+| The `phoneport_` tools vanish, or the MCP server exited with code 0 after a PhonePort update | The server closes by itself when a Store update waits and it is idle (from 1.1.1). Tell the user. Reconnect it: run `/mcp` in interactive Claude Code, or call a tool again in `claude -p`. Other hosts restart an MCP server their own way. Run `iosctl --doctor`, then observe again before input. See [the iosctl guide](tools/iosctl/README.md#updates) |
 
 ## Minimal qualification
 
