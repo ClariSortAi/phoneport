@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.1 (not released)
+## 1.1.1 (2026-12-12)
 
 Seen on 2026-12-12 on one Windows 11 PC (build 26200). First, the fault, with the Microsoft Store copy: PhonePort 1.0.3 was still installed there although 1.0.4 and 1.1.0 had been published. Six `iosctl --mcp` servers, started two days earlier by Claude Code sessions, were running. An update from the Microsoft Store staged 1.1.0 and then failed to register it with error 0x80073D02, and the event log `Microsoft-Windows-AppXDeploymentServer/Operational` named `iosctl` as the running app (events 638, 419 and 404). After those six processes and PhonePort were closed, the next update attempt installed 1.1.0.
 
