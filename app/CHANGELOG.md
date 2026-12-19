@@ -2,7 +2,7 @@
 
 ## 1.2.0 (not released)
 
-- Choose monthly or lifetime access in Help > Buy PhonePort. Manage monthly renewal through Microsoft. Existing lifetime purchases continue to work.
+- Choose monthly or lifetime access beside the trial countdown or in Help > Buy PhonePort. Manage monthly renewal through Microsoft. Existing lifetime purchases continue to work.
 - New Store downloads get 72 hours of full access from trial acquisition without an automatic charge. Existing timed trials keep their end dates.
 - The Store must offer the monthly add-on and the launchable base trial together with this version. See [the rollout steps](packaging/msix/README.md#phoneport-120-rollout).
 

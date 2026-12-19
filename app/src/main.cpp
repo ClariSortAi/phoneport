@@ -81,6 +81,7 @@ constexpr int kNetworkControl=41013;              // "Open network settings" on 
 constexpr int kTrialHelpControl=41014;            // the unlock panel's support link (help step trial-ended)
 constexpr int kNetworkHelpControl=41015;          // the idle screen network card's support link (network-public)
 constexpr int kGuideHelpFirst=41016;              // the setup guide's support links: + Guide::Help, through 41020
+constexpr int kPlansControl=41023;                // status bar shortcut to the plan chooser
 constexpr int kNotifyPanelCloseControl=41021;     // the notification panel's close button
 constexpr int kNotifyPanelOpenControl=41022;      // "Open <app> on the iPhone" from a clicked notification
 constexpr int kPeerFirst=41100, kPeerLast=41131;  // phones in the phone button's menu and the setup guide
@@ -286,6 +287,7 @@ struct App {
     } licensing;
     bool serviceStarted = false;   // AirPlay (or the self-test feed) and Bluetooth control are running
     bool controlStarted = false;   // NativeControl::Start ran (it stays started once the license locks)
+    HWND controlPlans = nullptr;   // beside the countdown during a three-day trial
     HWND controlBuy = nullptr;     // on the unlock panel
     std::wstring statusLicense;    // right end of the status bar: "Trial: 5 days left"
     bool selfTestLicenseGiven = false;
@@ -431,7 +433,7 @@ void RebuildFonts(App& app) {
     app.uiTitle = ui::CreateTextFont(app.window, 14, true);
     app.iconFont = ui::CreateIconFont(app.window, 11);
     for (HWND control : {app.controlPeer, app.controlHome, app.controlShot, app.controlRecord, app.controlFull,
-                         app.controlMenu, app.controlStatus, app.controlGuideOpen, app.controlNetwork,
+                         app.controlMenu, app.controlStatus, app.controlPlans, app.controlGuideOpen, app.controlNetwork,
                          app.controlTrialHelp, app.controlNetworkHelp}) {
         if (control) {
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(app.uiFont), TRUE);
@@ -1472,7 +1474,9 @@ UnlockLayout LayoutUnlock(App& app, HDC dc, const UnlockFonts& fonts, const RECT
     const std::vector<Part> above = {
         {L"Choose a PhonePort plan", fonts.headline, ui::kText, Scale(window, 12)},
         {L"Resume mirroring and controlling your iPhone.", fonts.lead, ui::kText, Scale(window, 4)},
-        {app.licensing.canBuy ? L"The Microsoft Store shows the price and handles the payment."
+        {app.licensing.canBuy ? (app.licensing.tracker.last && app.licensing.tracker.last->unlimitedTrial
+                                    ? L"Choose monthly or lifetime access. Both include every feature."
+                                    : L"The Microsoft Store shows the price and handles the payment.")
                               : L"To buy it, start PhonePort without administrator rights. The Microsoft Store does "
                                 L"not sell to an app running as administrator.",
          fonts.body, ui::kTextDim, Scale(window, 24)},
@@ -2199,8 +2203,10 @@ std::optional<store_license::Plan> ChoosePlan(App& app) {
     config.dwCommonButtons = TDCBF_CANCEL_BUTTON;
     config.pszWindowTitle = kAppTitle;
     config.pszMainInstruction = L"Choose a PhonePort plan";
-    config.pszContent = L"Both plans include every feature. The Microsoft Store shows your local price before you pay. "
-                        L"Billing starts when you buy.";
+    config.pszContent = app.licensing.state.kind == store_license::Kind::Trial
+        ? L"Every feature is included. Your trial ends without a charge. If you buy now, billing starts today. "
+          L"Microsoft shows your local price before you pay."
+        : L"Both plans include every feature. Microsoft shows your local price before you pay.";
     config.cButtons = ARRAYSIZE(choices);
     config.pButtons = choices;
     config.nDefaultButton = IDCANCEL;
@@ -2486,7 +2492,7 @@ ui::ButtonLook LookFor(const App& app, HWND control) {
     } else if (control == app.controlMenu) {
         look.glyph = ui::kGlyphMenu;
         look.showLabel = false;
-    } else if (control == app.controlGuideOpen) {
+    } else if (control == app.controlGuideOpen || control == app.controlPlans) {
         look.kind = ui::ButtonKind::Plain;
     } else if (control == app.controlBuy) {
         look.kind = ui::ButtonKind::Accent;
@@ -2655,7 +2661,12 @@ GuideState MakeGuideState(const App& app) {
                                   : days == 0 ? L"This is a free trial, and today is its last day."
                                   : L"This is a free trial with " + std::to_wstring(days) +
                                         (days == 1 ? L" day left." : L" days left.");
-        guide.terms = left + (app.licensing.canBuy ? L" To buy PhonePort, open Menu › Help › Buy PhonePort." : L"");
+        guide.terms = left;
+        if (app.licensing.canBuy) {
+            guide.terms += app.licensing.tracker.last && app.licensing.tracker.last->unlimitedTrial
+                ? L" No automatic charge. Select View plans for monthly or lifetime access."
+                : L" To buy PhonePort, open Menu › Help › Buy PhonePort.";
+        }
     }
     guide.adapterProblem = bluetooth_check::GuideText(app.adapter);
     const network_check::Advice advice = network_check::Advise(app.network);
@@ -2710,7 +2721,16 @@ void LayoutControls(App& app, int width, int height) {
         const int wanted = ui::ButtonWidth(app.controlPeer, LookFor(app, app.controlPeer), app.uiFont) + Scale(window, 14);
         MoveWindow(app.controlPeer, margin, y, std::min(room, std::clamp(wanted, Scale(window, 150), Scale(window, 300))),
                    button, TRUE);
-        MoveWindow(app.controlStatus, 0, height - status, width, status, TRUE);
+        int plansWidth = 0;
+        if (app.controlPlans && app.licensing.canBuy && app.licensing.state.kind == store_license::Kind::Trial &&
+            app.licensing.tracker.last && app.licensing.tracker.last->unlimitedTrial) {
+            plansWidth = ui::ButtonWidth(app.controlPlans, LookFor(app, app.controlPlans), app.uiFont);
+            MoveWindow(app.controlPlans, width - plansWidth, height - status, plansWidth, status, TRUE);
+        }
+        MoveWindow(app.controlStatus, 0, height - status, width - plansWidth, status, TRUE);
+        if (app.controlPlans) ShowWindow(app.controlPlans, plansWidth ? SW_SHOWNA : SW_HIDE);
+    } else if (app.controlPlans) {
+        ShowWindow(app.controlPlans, SW_HIDE);
     }
     if (app.videoWindow) {
         MoveWindow(app.videoWindow, 0, top, videoWidth, videoHeight, FALSE);
@@ -3406,6 +3426,7 @@ void OnCommand(App& app, UINT id) {
     case IDM_SUPPORT:
         OpenHelpLink(app, help_link::kHelpMenu);
         break;
+    case kPlansControl:
     case IDM_BUY_APP:
         BuyApp(app);
         break;
@@ -4539,6 +4560,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     app.lastControlStatus=L"Bluetooth control disconnected";
     app.phoneLabel=L"Pair Bluetooth";
     if(app.licensing.asked){
+        app.controlPlans=CreateWindowExW(0,L"BUTTON",L"View plans",WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,0,0,1,1,app.window,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPlansControl)),instance,nullptr);
+        ui::TrackHover(app.controlPlans,ui::kSurface);
         // The unlock panel's button; hidden unless the Store says the license is not active.
         app.controlBuy=CreateWindowExW(0,L"BUTTON",L"See purchase options",WS_CHILD|BS_OWNERDRAW,0,0,1,1,app.window,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDM_BUY_APP)),instance,nullptr);
