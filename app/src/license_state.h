@@ -9,6 +9,9 @@
 
 namespace store_license {
 
+enum class Plan { Lifetime, Monthly };
+inline constexpr wchar_t kMonthlyOffer[] = L"phoneport_monthly";
+
 // The fields of Windows.Services.Store.StoreAppLicense the receiver uses.
 struct Answer {
     bool ok = false;         // the Store returned a license; false when the call threw or timed out
@@ -16,7 +19,16 @@ struct Answer {
     bool isTrial = false;    // StoreAppLicense.IsTrial
     bool fromStore = false;  // StoreAppLicense.SkuStoreId is not empty: the Store issued this license
     int64_t expires = 0;     // StoreAppLicense.ExpirationDate in Unix seconds; 0 or less when missing
+    int64_t acquired = 0;       // trial SKU acquisition, or MSIX installation when offline
+    bool unlimitedTrial = false;  // Store permits launch even after the local preview ends
+    int64_t monthlyUntil = 0;    // only an active, matching add-on can set this
 };
+
+constexpr int64_t kPreviewSeconds = 3 * 24 * 60 * 60;
+// Keep the earliest observed start so a package update cannot restart the preview.
+int64_t ApplyPreview(Answer& answer, int64_t savedStart, int64_t now);
+bool IsUnlimitedTrial(const Answer& answer);
+void ReadAddOn(Answer& answer, const std::wstring& token, bool active, int64_t until);
 
 enum class Kind {
     NotStore,  // not installed from the Store, or no answer yet: no licensing UI
@@ -28,10 +40,10 @@ enum class Kind {
 struct State {
     Kind kind = Kind::NotStore;
     int daysLeft = -1;  // Trial only: whole days left, rounded up; 0 on the last day; -1 when unknown
+    bool monthly = false; // Full access backed by a renewable entitlement
 };
 
-// Fails open: an answer that is missing, or a license the Store did not issue,
-// never locks anything. Only an active-false license from the Store does.
+// Fails open: missing Store answers never lock out a paying customer.
 State Map(const Answer& answer, int64_t now);
 
 // How long after a trial's own end date the Store may still call it active before PhonePort
@@ -51,14 +63,14 @@ struct Tracker {
 
     // A failed read changes nothing: the last successful answer stands.
     void Record(const Answer& answer);
-    // Succeeded or AlreadyPurchased: Full for the rest of the run, whatever later reads say,
+    // Lifetime only. Succeeded or AlreadyPurchased: Full for the rest of the run, whatever later reads say,
     // because a read right after a purchase can still return the old license.
-    void RecordPurchase(bool owned);
+    void RecordPurchase(bool owned, Plan plan = Plan::Lifetime);
     // Full after a purchase or before any successful read; otherwise the last answer mapped
     // at `now`. A Store trial past its own end date stays a trial with 0 days left for
     // kTrialGrace, then it is Inactive, whatever the Store's active flag says.
     State Current(int64_t now) const;
-    // True when the last answer is a Store trial whose expiry the local clock has passed, so
+    // True when the trial ended or a subscription is close to renewal, so
     // the Store must be asked; then again at most every 10 minutes until it answers otherwise.
     // This goes on after the lock: a purchase made in the Store app is then seen and unlocks.
     bool TakeExpiryCheck(int64_t now);
@@ -78,7 +90,7 @@ inline bool AllowsService(Kind kind) {
 
 const char* KindName(Kind kind);
 
-// --selftest-license <trial:N|expired|overdue|licensed>: the answer the Store would give.
+// --selftest-license <trial:N|preview|monthly|lapsed|expired|overdue|licensed>: the answer the Store would give.
 // N is 1 to 365 days. `overdue` is a trial the Store still calls active a day after its end
 // date. Nothing else is accepted.
 std::optional<Answer> ParseSelfTest(const std::wstring& value, int64_t now);

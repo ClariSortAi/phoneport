@@ -43,6 +43,7 @@ struct Settings {
     bool connectedLinkShown = false;
     // The one-time line pointing to Help > Rate PhonePort… (rating.h): mirror sessions with
     // Bluetooth control used so far, and whether the line has been shown.
+    long long previewStart = 0;  // earliest Store acquisition or install, Unix seconds
     int rateControlSessions = 0;
     bool rateNudgeShown = false;
     // Receiver > Show iPhone notifications: the notification reader and its in-memory store.

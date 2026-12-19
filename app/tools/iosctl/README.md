@@ -125,11 +125,11 @@ Normal capture, input and verification reject images older than one second. For 
 |---|---|
 | `full` | PhonePort was bought |
 | `trial` | The free trial is running |
-| `trial_ended` | The free trial has ended. Mirroring and phone control are off until PhonePort is bought |
+| `trial_ended` | The trial or subscription ended. Mirroring and phone control are off until access resumes |
 | `no_store_licence` | Not a Microsoft Store copy (a ZIP or source build) |
 | `unknown` | A receiver older than 1.0.5, a Store copy whose Store answer has not arrived yet, or no answer |
 
-For a trial whose days are known, the result also gives `trial_days_left` (0 to 254) and `license_note`, one line such as `Free trial: 12 days left. To buy, open PhonePort's Menu, Help, Buy PhonePort.` (`The free trial ends today.` on the last day). With `trial_ended`, the `next` of `--doctor`, `phoneport_status`, the `status` command and every MCP tool failure says that the trial has ended, that mirroring and control are off until PhonePort is bought, and where the Buy item is, in place of setup advice. A refusal of a tool's arguments keeps its own `next`. A locked receiver has no picture, so `status` then fails; its error line still carries `license` and that `next`, because the licence is asked before any frame is read.
+For a trial whose days are known, the result also gives `trial_days_left` (0 to 254) and `license_note`, one line such as `Free trial: 12 days left. To buy, open PhonePort's Menu, Help, Buy PhonePort.` (`Less than 24 hours remain in the free trial.` on the last day). With `trial_ended`, the `next` of `--doctor`, `phoneport_status`, the `status` command and every MCP tool failure says that the trial has ended, that mirroring and control are off until PhonePort is bought, and where the Buy item is, in place of setup advice. A refusal of a tool's arguments keeps its own `next`. A locked receiver has no picture, so `status` then fails; its error line still carries `license` and that `next`, because the licence is asked before any frame is read.
 
 PhonePort hides its Buy item while it runs as administrator, because the Microsoft Store does not sell to an app running as administrator. A 1.0.5 receiver says so in its answer. The trial line and the trial-ended `next` then say that PhonePort is running as administrator and its Buy item is hidden, and that to buy, the person starts PhonePort without administrator rights and then opens Menu, Help, Buy PhonePort.
 

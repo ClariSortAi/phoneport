@@ -45,6 +45,52 @@ Answer StoreAnswer(bool active, bool trial, int64_t expires) {
     return answer;
 }
 
+void CheckPlans() {
+    using namespace store_license;
+    const int64_t end = kNow + 72 * 60 * 60;
+    auto trial = StoreAnswer(true, true, 253402214400);
+    trial.unlimitedTrial = IsUnlimitedTrial(trial);
+    trial.acquired = kNow;
+    Check(ApplyPreview(trial, 0, end + 1) == kNow && trial.expires == end,
+          "delayed first launch uses the download time");
+    Check(Map(trial, kNow).daysLeft == 3, "three days at acquisition");
+    Check(Map(trial, end - 1).kind == Kind::Trial && Map(trial, end).kind == Kind::Inactive,
+          "exact 72 hour boundary on the unlimited base");
+    trial.acquired = end;
+    Check(ApplyPreview(trial, kNow, end) == kNow && trial.expires == end, "an update cannot restart the clock");
+    trial.acquired = 0;
+    Check(ApplyPreview(trial, kNow, end) == kNow, "offline launch uses saved start");
+    auto legacy = StoreAnswer(true, true, kNow + 7 * kDay);
+    Check(!IsUnlimitedTrial(legacy) && ApplyPreview(legacy, 0, kNow) == 0 && legacy.expires == kNow + 7 * kDay,
+          "keep a finite trial's original end date");
+    ReadAddOn(trial, L"phoneport_monthly_other", true, end + kDay);
+    ReadAddOn(trial, kMonthlyOffer, false, end + kDay);
+    ReadAddOn(trial, kMonthlyOffer, true, 253402214400);
+    Check(trial.monthlyUntil == 0, "ignore lookalikes, revoked or unbounded add-ons");
+    Tracker tracker;
+    tracker.Record(trial);
+    tracker.RecordPurchase(true, Plan::Monthly);
+    Check(!tracker.purchased && tracker.Current(end).kind == Kind::Inactive,
+          "checkout alone does not grant a subscription or lifetime");
+    ReadAddOn(trial, kMonthlyOffer, true, end + kDay);
+    tracker.Record(trial);
+    tracker.Record(Answer{});
+    Check(tracker.Current(end).monthly && AllowsService(tracker.Current(end).kind), "active subscription survives a read error");
+    Check(!tracker.TakeExpiryCheck(end) && tracker.TakeExpiryCheck(end + kDay - 60), "check renewal close to expiry");
+    Check(tracker.Current(end + kDay).kind == Kind::Inactive, "lapsed subscription locks even on a stale active flag");
+    ReadAddOn(trial, kMonthlyOffer, true, end + 2 * kDay);
+    tracker.Record(trial);
+    Check(tracker.Current(end + kDay).monthly, "renewal restores full access");
+    trial.monthlyUntil = 0;
+    tracker.Record(trial);
+    Check(tracker.Current(end + kDay).kind == Kind::Inactive, "revocation is observed");
+    auto paid = StoreAnswer(true, false, 0);
+    ReadAddOn(paid, kMonthlyOffer, true, end);
+    Check(!Map(paid, kNow).monthly && Map(paid, end).kind == Kind::Full, "lifetime always wins");
+    Check(Map(*ParseSelfTest(L"monthly", kNow), kNow).monthly, "monthly self-test");
+    Check(Map(*ParseSelfTest(L"lapsed", kNow), kNow).kind == Kind::Inactive, "lapsed self-test");
+}
+
 void CheckMapping() {
     Check(Map(StoreAnswer(true, false, 253402214400), kNow).kind == Kind::Full, "active full license: full");
     Check(Map(StoreAnswer(true, false, 0), kNow).kind == Kind::Full, "active full license without expiry: full");
@@ -405,6 +451,7 @@ void CheckHelpLinks() {
 }  // namespace
 
 int main() {
+    CheckPlans();
     CheckMapping();
     CheckSelfTestParser();
     CheckTracker();

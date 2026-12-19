@@ -382,13 +382,13 @@ static class Tests {
         }
         Check(LicenseState.Parse(Licence(LicenseState.Trial,LicenseState.DaysUnknown,1)).Note()==null,"trial with unknown days, running as administrator: still nothing said");
         {var admin=LicenseState.Parse(Licence(LicenseState.Inactive,LicenseState.DaysUnknown,1));
-         Check(admin.Ended && admin.EndedNext()=="The free trial has ended. Mirroring and phone control are off until PhonePort is bought. "+LicenseState.BuyAsAdministrator,"trial ended, running as administrator: the next step says why Buy is hidden");
+         Check(admin.Ended && admin.EndedNext()=="The free trial or subscription has ended. Mirroring and phone control are off until access resumes. "+LicenseState.BuyAsAdministrator,"trial ended, running as administrator: the next step says why Buy is hidden");
          Check(LicenseState.BuyAsAdministrator.Contains("running as administrator") && LicenseState.BuyAsAdministrator.Contains("Buy item is hidden")
              && LicenseState.BuyAsAdministrator.Contains("start PhonePort without administrator rights") && LicenseState.BuyAsAdministrator.Contains("Microsoft Store does not sell to an app running as administrator")
              && LicenseState.BuyAsAdministrator.EndsWith("then open Menu, Help, Buy PhonePort.",StringComparison.Ordinal),"the administrator line matches the receiver's own unlock-panel words");}
         Check(LicenseState.Parse(Licence(LicenseState.Inactive,LicenseState.DaysUnknown)).EndedNext().EndsWith(LicenseState.BuyWhere,StringComparison.Ordinal),"a receiver that never sets bit 16 is told where the Buy item is");
         var today=LicenseState.Parse(Licence(LicenseState.Trial,0));
-        Check(today.DaysLeft==0 && today.Note()=="The free trial ends today. To buy, open PhonePort's Menu, Help, Buy PhonePort.","days 0: the trial ends today");
+        Check(today.DaysLeft==0 && today.Note()=="Less than 24 hours remain in the free trial. To buy, open PhonePort's Menu, Help, Buy PhonePort.","days 0: the trial ends today");
         Check(LicenseState.Parse(Licence(LicenseState.Trial,1)).Note()=="Free trial: 1 day left. To buy, open PhonePort's Menu, Help, Buy PhonePort.","days 1: one day left, singular");
         Check(LicenseState.Parse(Licence(LicenseState.Trial,254)).Note()=="Free trial: 254 days left. To buy, open PhonePort's Menu, Help, Buy PhonePort.","days 254: the largest count");
         var unsure=LicenseState.Parse(Licence(LicenseState.Trial,LicenseState.DaysUnknown));
@@ -402,7 +402,7 @@ static class Tests {
              Check(shown.Count==1 && !shown.ContainsKey("trial_days_left"),"kind "+kind+" reports only license, whatever its day bits say");
          }}
         var ended=LicenseState.Parse(Licence(LicenseState.Inactive,LicenseState.DaysUnknown));
-        Check(ended.EndedNext().Contains("free trial has ended") && ended.EndedNext().Contains("Mirroring and phone control are off until PhonePort is bought")
+        Check(ended.EndedNext().Contains("free trial or subscription has ended") && ended.EndedNext().Contains("Mirroring and phone control are off until access resumes")
             && ended.EndedNext().Contains("Menu, Help, Buy PhonePort"),"after the trial the next step says it ended, what is off and where Buy is");
         foreach(string line in new[]{ended.EndedNext(),today.Note(),LicenseState.Parse(Licence(LicenseState.Trial,5)).Note(),
             LicenseState.Parse(Licence(LicenseState.Inactive,LicenseState.DaysUnknown,1)).EndedNext(),LicenseState.Parse(Licence(LicenseState.Trial,5,1)).Note()})

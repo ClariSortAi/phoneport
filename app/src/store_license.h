@@ -35,6 +35,7 @@ enum class RateStart { Started, AlreadyOpen, Unavailable };
 
 struct Event {
     enum class Type { License, Purchase, Rating } type = Type::License;
+    Plan plan = Plan::Lifetime;             // Purchase only
     Answer answer;                          // License
     Purchase outcome = Purchase::Failed;    // Purchase
     Rating rating = Rating::Failed;         // Rating
@@ -52,11 +53,11 @@ public:
     // on the window's thread. With `simulated` (a self-test), no Store call is made:
     // that answer is queued instead, and Buy simulates a successful purchase.
     void Start(HWND window, UINT message, const std::optional<Answer>& simulated);
-    // Opens the Store's purchase dialog for this app, owned by the window. Call on the
+    // Opens the Store's purchase dialog for the chosen plan, owned by the window. Call on the
     // window's thread; it does not block. The outcome arrives as a Purchase event; the
     // license is read again after it (at 2, 10 and 30 s after a successful purchase).
     // False when a purchase is already in progress.
-    bool Buy();
+    bool Buy(Plan plan);
     // Opens the Store's rate-and-review dialog for this app, owned by the window
     // (StoreContext.RequestRateAndReviewAppAsync). Call on the window's thread; it does not
     // block. The outcome arrives as a Rating event. Unavailable when no Store context could

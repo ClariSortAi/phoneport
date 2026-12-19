@@ -67,7 +67,7 @@ Rules:
 
 ## Releases
 
-Releases ship only through the Microsoft Store (7-day free trial, then a one-time purchase). No ZIP is published from 1.0.0 on.
+Releases ship only through the Microsoft Store (3-day free trial from download, then monthly or lifetime access). No ZIP is published from 1.0.0 on.
 
 - Partner Center identity (Product identity page):
   - `Package/Identity/Name`: `GraniteAi.PhonePort`

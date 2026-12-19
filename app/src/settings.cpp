@@ -216,6 +216,7 @@ void Settings::Load() {
     setupGuideSeen = ReadInt(path, L"SetupGuideSeen", 0) != 0;
     setupControlled = ReadInt(path, L"SetupControlled", 0) != 0;
     connectedLinkShown = ReadInt(path, L"ConnectedLinkShown", 0) != 0;
+    previewStart = _wtoi64(ReadString(path, L"PreviewStart", L"0").c_str());
     rateControlSessions = std::clamp(ReadInt(path, L"RateControlSessions", 0), 0, 1000);
     rateNudgeShown = ReadInt(path, L"RateNudgeShown", 0) != 0;
     showNotifications = ReadInt(path, L"ShowNotifications", 0) != 0;
@@ -295,6 +296,7 @@ void Settings::Save() const {
     line(L"SetupGuideSeen", setupGuideSeen ? L"1" : L"0");
     line(L"SetupControlled", setupControlled ? L"1" : L"0");
     line(L"ConnectedLinkShown", connectedLinkShown ? L"1" : L"0");
+    if (previewStart > 0) line(L"PreviewStart", std::to_wstring(previewStart));
     line(L"RateControlSessions", std::to_wstring(rateControlSessions));
     line(L"RateNudgeShown", rateNudgeShown ? L"1" : L"0");
     line(L"ShowNotifications", showNotifications ? L"1" : L"0");

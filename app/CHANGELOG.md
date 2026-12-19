@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0 (not released)
+
+- Choose monthly or lifetime access in Help > Buy PhonePort. Manage monthly renewal through Microsoft. Existing lifetime purchases continue to work.
+- New Store downloads get 72 hours of full access from trial acquisition without an automatic charge. Existing timed trials keep their end dates.
+- The Store must offer the monthly add-on and the launchable base trial together with this version. See [the rollout steps](packaging/msix/README.md#phoneport-120-rollout).
+
 ## 1.1.1 (2026-12-12)
 
 Seen on 2026-12-12 on one Windows 11 PC (build 26200). First, the fault, with the Microsoft Store copy: PhonePort 1.0.3 was still installed there although 1.0.4 and 1.1.0 had been published. Six `iosctl --mcp` servers, started two days earlier by Claude Code sessions, were running. An update from the Microsoft Store staged 1.1.0 and then failed to register it with error 0x80073D02, and the event log `Microsoft-Windows-AppXDeploymentServer/Operational` named `iosctl` as the running app (events 638, 419 and 404). After those six processes and PhonePort were closed, the next update attempt installed 1.1.0.

@@ -10,6 +10,26 @@ constexpr int64_t kNoExpiry = 221845392000;  // 9000-01-01T00:00:00Z
 
 }  // namespace
 
+int64_t ApplyPreview(Answer& answer, int64_t savedStart, int64_t now) {
+    if (!answer.unlimitedTrial || !answer.ok || !answer.fromStore || !answer.isTrial) return savedStart;
+    int64_t start = answer.acquired;
+    if (savedStart > 0 && (start <= 0 || savedStart < start)) start = savedStart;
+    if (start <= 0 || start > now) start = now;
+    answer.expires = start + kPreviewSeconds;
+    return start;
+}
+
+bool IsUnlimitedTrial(const Answer& answer) {
+    return answer.ok && answer.fromStore && answer.isActive && answer.isTrial &&
+           (answer.expires >= kNoExpiry || answer.expires <= 0);
+}
+
+void ReadAddOn(Answer& answer, const std::wstring& token, bool active, int64_t until) {
+    if (active && token == kMonthlyOffer && until > answer.monthlyUntil && until < kNoExpiry) {
+        answer.monthlyUntil = until;
+    }
+}
+
 State Map(const Answer& answer, int64_t now) {
     State state;
     if (!answer.ok) {
@@ -20,12 +40,21 @@ State Map(const Answer& answer, int64_t now) {
         state.kind = Kind::NotStore;  // registered locally, not installed from the Store
         return state;
     }
+    if (answer.isActive && !answer.isTrial) {
+        state.kind = Kind::Full;
+        return state;
+    }
+    if (answer.monthlyUntil > now) {
+        state.kind = Kind::Full;
+        state.monthly = true;
+        return state;
+    }
     if (!answer.isActive) {
         state.kind = Kind::Inactive;
         return state;
     }
-    if (!answer.isTrial) {
-        state.kind = Kind::Full;
+    if (answer.unlimitedTrial && answer.expires > 0 && now >= answer.expires) {
+        state.kind = Kind::Inactive;
         return state;
     }
     state.kind = Kind::Trial;
@@ -33,7 +62,7 @@ State Map(const Answer& answer, int64_t now) {
         return state;  // days left unknown
     }
     const int64_t remaining = answer.expires - now;
-    // The final 24 hours count as 0 ("Trial ends today", and the rating line stays quiet).
+    // The final 24 hours count as 0 ("Under 24 hours left", and the rating line stays quiet).
     state.daysLeft = remaining < kDay ? 0 : static_cast<int>((remaining + kDay - 1) / kDay);
     return state;
 }
@@ -44,8 +73,9 @@ void Tracker::Record(const Answer& answer) {
     }
 }
 
-void Tracker::RecordPurchase(bool owned) {
-    purchased = purchased || owned;
+void Tracker::RecordPurchase(bool owned, Plan plan) {
+    // A monthly checkout is never a permanent receipt. Wait for AddOnLicenses.
+    purchased = purchased || (owned && plan == Plan::Lifetime);
 }
 
 State Tracker::Current(int64_t now) const {
@@ -64,8 +94,11 @@ State Tracker::Current(int64_t now) const {
 }
 
 bool Tracker::TakeExpiryCheck(int64_t now) {
-    if (purchased || !last || !last->fromStore || !last->isActive || !last->isTrial || last->expires <= 0 ||
-        last->expires >= kNoExpiry || now < last->expires) {
+    if (purchased || !last || !last->fromStore || (last->isActive && !last->isTrial)) return false;
+    const bool renewal = last->monthlyUntil > 0 && last->monthlyUntil <= now + 10 * 60;
+    const bool expired = last->monthlyUntil <= now &&
+        last->isActive && last->expires > 0 && last->expires < kNoExpiry && now >= last->expires;
+    if (!renewal && !expired) {
         return false;
     }
     // Guard against a backward wall-clock jump stalling checks indefinitely.
@@ -95,6 +128,18 @@ std::optional<Answer> ParseSelfTest(const std::wstring& value, int64_t now) {
     Answer answer;
     answer.ok = true;
     answer.fromStore = true;
+    if (value == L"monthly" || value == L"lapsed") {
+        answer.isTrial = answer.isActive = answer.unlimitedTrial = true;
+        answer.expires = now - kDay;
+        answer.monthlyUntil = now + (value == L"monthly" ? 30 * kDay : -1);
+        return answer;
+    }
+    if (value == L"preview") {
+        answer.isTrial = answer.isActive = answer.unlimitedTrial = true;
+        answer.acquired = now;
+        answer.expires = now + kPreviewSeconds;
+        return answer;
+    }
     if (value == L"licensed") {
         answer.isActive = true;
         return answer;

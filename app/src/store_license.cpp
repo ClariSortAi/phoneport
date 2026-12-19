@@ -41,6 +41,9 @@
 #include <shobjidl_core.h>
 
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.ApplicationModel.h>
+#include <ctime>
 #include <winrt/Windows.Services.Store.h>
 
 #include <algorithm>
@@ -64,6 +67,8 @@ using winrt::Windows::Services::Store::StoreAppLicense;
 using winrt::Windows::Services::Store::StoreContext;
 using winrt::Windows::Services::Store::StoreProduct;
 using winrt::Windows::Services::Store::StoreProductResult;
+using winrt::Windows::Services::Store::StoreProductQueryResult;
+using winrt::Windows::Services::Store::StoreDurationUnit;
 using winrt::Windows::Services::Store::StorePurchaseResult;
 using winrt::Windows::Services::Store::StorePurchaseStatus;
 using winrt::Windows::Services::Store::StoreRateAndReviewResult;
@@ -111,6 +116,16 @@ struct Shared {
             std::lock_guard<std::mutex> lock(mutex);
             if (closed) return;
             events.push_back(event);
+        }
+        Notify();
+    }
+    void Offer(const StoreProduct& item) {
+        auto ref = winrt::make_agile(item);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (closed) return;
+            product = std::move(ref);
+            productReady = true;
         }
         Notify();
     }
@@ -197,6 +212,8 @@ struct StoreLicense::Impl {
     std::thread worker;
     // Window thread only.
     bool buying = false;
+    Plan buyingPlan = Plan::Lifetime;
+    IAsyncOperation<StoreProductQueryResult> addOns{nullptr};
     bool rating = false;
     StoreContext purchaseContext{nullptr};  // also opens the rating dialog
     IAsyncOperation<StoreProductResult> lookup{nullptr};
@@ -235,6 +252,40 @@ struct StoreLicense::Impl {
         return true;
     }
 
+    // The unlimited base trial keeps Windows willing to launch the app. The
+    // preview starts at acquisition, even if PhonePort is opened days later.
+    static int64_t TrialStart(Shared& state, const StoreContext& context) {
+        try {
+            const auto op = context.GetStoreProductForCurrentAppAsync();
+            if (Wait(state, op, std::chrono::seconds(3))) {
+                const auto result = op.GetResults();
+                winrt::check_hresult(result.ExtendedError());
+                if (const auto product = result.Product()) {
+                    for (const auto& sku : product.Skus()) {
+                        if (!sku.IsTrial() || !sku.IsInUserCollection()) continue;
+                        if (const auto data = sku.CollectionData()) {
+                            const auto start = winrt::clock::to_time_t(data.AcquiredDate());
+                            if (start > 0) return start;
+                        }
+                    }
+                }
+            }
+            LOGW("[STORE] no trial acquisition date; using package install date");
+        } catch (const winrt::hresult_error& error) {
+            LOGW("[STORE] acquisition lookup failed (0x%08lX); using install date", Code(error));
+        } catch (const std::exception& error) {
+            LOGW("[STORE] acquisition lookup failed (%s); using install date", error.what());
+        }
+        try {
+            return winrt::clock::to_time_t(winrt::Windows::ApplicationModel::Package::Current().InstalledDate());
+        } catch (const winrt::hresult_error& error) {
+            LOGW("[STORE] package install date unavailable (0x%08lX)", Code(error));
+        } catch (const std::exception& error) {
+            LOGW("[STORE] package install date unavailable (%s)", error.what());
+        }
+        return 0;
+    }
+
     static Answer ReadLicense(Shared& state, const StoreContext& context) {
         Answer answer;
         if (!context || state.quitting.load(std::memory_order_acquire)) {
@@ -255,12 +306,22 @@ struct StoreLicense::Impl {
                 }
                 return answer;
             }
-            answer.ok = true;
             answer.isActive = license.IsActive();
             answer.isTrial = license.IsTrial();
             const winrt::hstring sku = license.SkuStoreId();
             answer.fromStore = !sku.empty();
             answer.expires = static_cast<int64_t>(winrt::clock::to_time_t(license.ExpirationDate()));
+            // An add-on may outlast the preview. A full app license always wins.
+            if (answer.fromStore && (answer.isTrial || !answer.isActive)) {
+                for (const auto& entry : license.AddOnLicenses()) {
+                    const auto item = entry.Value();
+                    ReadAddOn(answer, item.InAppOfferToken().c_str(), item.IsActive(),
+                              static_cast<int64_t>(winrt::clock::to_time_t(item.ExpirationDate())));
+                }
+            }
+            answer.ok = true;
+            answer.unlimitedTrial = IsUnlimitedTrial(answer);
+            if (answer.unlimitedTrial) answer.acquired = TrialStart(state, context);
             if (!state.quitting.load(std::memory_order_acquire)) {
                 LOGI("[STORE] license: active=%d trial=%d sku=%ls expires=%lld", answer.isActive ? 1 : 0,
                      answer.isTrial ? 1 : 0, sku.empty() ? L"(none)" : sku.c_str(), static_cast<long long>(answer.expires));
@@ -443,23 +504,65 @@ void StoreLicense::Start(HWND window, UINT message, const std::optional<Answer>&
     s.worker = std::thread([state = s.shared] { Impl::Loop(state); });
 }
 
-bool StoreLicense::Buy() {
+bool StoreLicense::Buy(Plan plan) {
     Impl& s = *impl_;
+    if (s.buying || (!s.simulated && !s.worker.joinable())) return false;
+    s.buying = true;
+    s.buyingPlan = plan;
     if (s.simulated) {
         LOGI("[STORE] self-test: purchase simulated as succeeded");
         s.shared->PushPurchase(Purchase::Succeeded);
         Answer bought;
         bought.ok = bought.isActive = bought.fromStore = true;
+        if (plan == Plan::Monthly) {
+            bought.isTrial = bought.unlimitedTrial = true;
+            bought.expires = std::time(nullptr) - 86400;
+            bought.monthlyUntil = std::time(nullptr) + 30 * 86400;
+        }
         Impl::PushLicense(*s.shared, bought);
         return true;
     }
-    if (s.buying || !s.worker.joinable()) {
-        return false;
-    }
-    s.buying = true;
     const std::shared_ptr<Shared> state = s.shared;
     try {
         s.EnsureDialogContext();
+        if (plan == Plan::Monthly) {
+            // Store subscriptions are Durable products. Never fall back to the app
+            // purchase if the plan is missing, unlisted or has a different period.
+            s.addOns = s.purchaseContext.GetAssociatedStoreProductsAsync(
+                std::vector<winrt::hstring>{L"Durable"});
+            s.addOns.Completed([state](const IAsyncOperation<StoreProductQueryResult>& op, AsyncStatus status) {
+                if (state->quitting.load(std::memory_order_acquire)) return;
+                try {
+                    if (status == AsyncStatus::Completed) {
+                        const auto result = op.GetResults();
+                        winrt::check_hresult(result.ExtendedError());
+                        for (const auto& entry : result.Products()) {
+                            const auto product = entry.Value();
+                            if (product.InAppOfferToken() != kMonthlyOffer) continue;
+                            for (const auto& sku : product.Skus()) {
+                                if (!sku.IsSubscription()) continue;
+                                const auto terms = sku.SubscriptionInfo();
+                                if (terms && terms.BillingPeriodUnit() == StoreDurationUnit::Month &&
+                                    terms.BillingPeriod() == 1 && !terms.HasTrialPeriod()) {
+                                    state->Offer(product);
+                                    return;
+                                }
+                            }
+                        }
+                        LOGW("[STORE] monthly plan unavailable or unexpected terms");
+                        state->PushPurchase(Purchase::NotListed);
+                        return;
+                    }
+                    LOGW("[STORE] monthly lookup ended with status %d", static_cast<int>(status));
+                } catch (const winrt::hresult_error& error) {
+                    LOGW("[STORE] monthly lookup failed (0x%08lX)", Code(error));
+                } catch (const std::exception& error) {
+                    LOGW("[STORE] monthly lookup failed (%s)", error.what());
+                }
+                state->PushPurchase(Purchase::Failed);
+            });
+            return true;
+        }
         s.lookup = s.purchaseContext.GetStoreProductForCurrentAppAsync();
         s.lookup.Completed([state](const IAsyncOperation<StoreProductResult>& operation, AsyncStatus status) {
             if (state->quitting.load(std::memory_order_acquire)) return;
@@ -469,13 +572,7 @@ bool StoreLicense::Buy() {
                     const auto result = operation.GetResults();
                     const int32_t error = result.ExtendedError();
                     if (error == 0 && result.Product()) {
-                        {
-                            std::lock_guard<std::mutex> lock(state->mutex);
-                            if (state->closed) return;
-                            state->product = winrt::make_agile(result.Product());
-                            state->productReady = true;
-                        }
-                        state->Notify();  // the window's thread opens the dialog (see Take)
+                        state->Offer(result.Product());
                         return;
                     }
                     LOGW("[STORE] this app's Store listing could not be read (0x%08lX)", static_cast<unsigned long>(error));
@@ -627,8 +724,9 @@ std::vector<Event> StoreLicense::Take() {
             taken.push_back(failed);
         }
     }
-    for (const Event& event : taken) {
+    for (Event& event : taken) {
         if (event.type == Event::Type::Purchase) {
+            event.plan = s.buyingPlan;
             s.buying = false;
         } else if (event.type == Event::Type::Rating) {
             s.rating = false;
@@ -662,9 +760,11 @@ void StoreLicense::Stop() {
             LOGW("[STORE] could not cancel the %s on close", what);
         }
     };
+    cancel(s.addOns, "monthly lookup");
     cancel(s.lookup, "purchase");
     cancel(s.request, "purchase");
     cancel(s.rateRequest, "rating");
+    s.addOns = nullptr;
     s.lookup = nullptr;
     s.request = nullptr;
     s.rateRequest = nullptr;

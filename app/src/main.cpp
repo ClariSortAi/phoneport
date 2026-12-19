@@ -289,7 +289,7 @@ struct App {
     HWND controlBuy = nullptr;     // on the unlock panel
     std::wstring statusLicense;    // right end of the status bar: "Trial: 5 days left"
     bool selfTestLicenseGiven = false;
-    std::wstring selfTestLicense;  // --selftest-license <trial:N|expired|overdue|licensed>
+    std::wstring selfTestLicense;  // --selftest-license <trial:N|preview|monthly|lapsed|expired|overdue|licensed>
     // Help > Rate PhonePort… and its one-time status bar line (rating.h).
     rating::Nudge rateNudge;       // from settings.ini, or --selftest-rating
     ULONGLONG rateNudgeUntil = 0;  // the line is up until then; non-zero once it was shown in this run
@@ -1269,6 +1269,13 @@ void SyncMenu(App& app) {
     } else if (!buy && present) {
         DeleteMenu(menu, IDM_BUY_APP, MF_BYCOMMAND);
     }
+    const bool manage = GetMenuState(menu, IDM_MANAGE_MONTHLY, MF_BYCOMMAND) != static_cast<UINT>(-1);
+    if (app.licensing.state.monthly && !manage) {
+        HMENU help = GetSubMenu(menu, GetMenuItemCount(menu) - 1);
+        InsertMenuW(help, 1, MF_BYPOSITION | MF_STRING, IDM_MANAGE_MONTHLY, L"&Manage subscription…");
+    } else if (!app.licensing.state.monthly && manage) {
+        DeleteMenu(menu, IDM_MANAGE_MONTHLY, MF_BYCOMMAND);
+    }
     // Help > Rate PhonePort… sits under PhonePort support, in a copy from the Store only.
     const bool rate = RateOffered(app);
     const bool ratePresent = GetMenuState(menu, IDM_RATE_APP, MF_BYCOMMAND) != static_cast<UINT>(-1);
@@ -1330,6 +1337,7 @@ HRESULT CALLBACK OpenLinkCallback(HWND, UINT message, WPARAM, LPARAM lParam, LON
 
 // "Trial: 5 days left" while the Store trial runs; empty otherwise.
 std::wstring TrialLabel(const App& app) {
+    if (app.licensing.state.monthly) return L"Monthly plan";
     if (app.licensing.state.kind != store_license::Kind::Trial) {
         return {};
     }
@@ -1338,7 +1346,7 @@ std::wstring TrialLabel(const App& app) {
         return L"Free trial";
     }
     if (days == 0) {
-        return L"Trial ends today";
+        return L"Under 24 hours left";
     }
     return L"Trial: " + std::to_wstring(days) + (days == 1 ? L" day left" : L" days left");
 }
@@ -1462,15 +1470,15 @@ UnlockLayout LayoutUnlock(App& app, HDC dc, const UnlockFonts& fonts, const RECT
     };
     // No price here: the Store's dialog shows the buyer's own price.
     const std::vector<Part> above = {
-        {L"Your free trial has ended", fonts.headline, ui::kText, Scale(window, 12)},
-        {L"Buy PhonePort to keep mirroring and controlling your iPhone.", fonts.lead, ui::kText, Scale(window, 4)},
+        {L"Choose a PhonePort plan", fonts.headline, ui::kText, Scale(window, 12)},
+        {L"Resume mirroring and controlling your iPhone.", fonts.lead, ui::kText, Scale(window, 4)},
         {app.licensing.canBuy ? L"The Microsoft Store shows the price and handles the payment."
                               : L"To buy it, start PhonePort without administrator rights. The Microsoft Store does "
                                 L"not sell to an app running as administrator.",
          fonts.body, ui::kTextDim, Scale(window, 24)},
     };
     const std::vector<Part> below = {
-        {L"Mirroring and Bluetooth control are off until PhonePort is bought.", fonts.fine, ui::kTextFaint, 0},
+        {L"Mirroring and Bluetooth control are paused.", fonts.fine, ui::kTextFaint, 0},
     };
     const auto measure = [&](const Part& part) {
         HGDIOBJ old = SelectObject(dc, part.font);
@@ -1998,7 +2006,7 @@ void InitLicensing(App& app) {
             licensing.asked = true;
             LOGI("[LICENSE] self-test: simulating the Store's answer '%ls'", app.selfTestLicense.c_str());
         } else {
-            LOGW("[LICENSE] --selftest-license needs trial:<1-365>, expired, overdue, licensed or store; no licensing in this run");
+            LOGW("[LICENSE] --selftest-license needs trial:<1-365>, preview, expired, overdue, licensed, monthly, lapsed or store; no licensing in this run");
         }
     } else if (!SelfTesting(app) && store_license::HasPackageIdentity()) {
         licensing.asked = true;
@@ -2041,8 +2049,8 @@ void ApplyLicense(App& app, const store_license::State& state, bool thank) {
     licensing.answered = true;
     KillTimer(app.window, kLicenseWaitTimer);
     licensing.state = state;
-    if (first || state.kind != before.kind || state.daysLeft != before.daysLeft) {
-        LOGI("[LICENSE] %s%s", store_license::KindName(state.kind),
+    if (first || state.kind != before.kind || state.daysLeft != before.daysLeft || state.monthly != before.monthly) {
+        LOGI("[LICENSE] %s%s", state.monthly ? "monthly" : store_license::KindName(state.kind),
              state.kind == store_license::Kind::Trial ? (", days left " + std::to_string(state.daysLeft)).c_str() : "");
     }
     if (store_license::AllowsService(state.kind)) {
@@ -2102,12 +2110,19 @@ void OnLicenseEvents(App& app) {
             OnRatingEvent(app, event.rating);
         } else if (event.type == store_license::Event::Type::Purchase) {
             LOGI("[LICENSE] purchase: %s", store_license::PurchaseName(event.outcome));
-            Toast(app, PurchaseMessage(event.outcome));
             const bool owned = event.outcome == store_license::Purchase::Succeeded ||
                                event.outcome == store_license::Purchase::AlreadyPurchased;
-            if (owned) {
+            const bool monthly = event.plan == store_license::Plan::Monthly;
+            if (monthly && owned) {
+                Toast(app, L"Checking your monthly subscription with Microsoft…");
+            } else if (monthly && event.outcome == store_license::Purchase::NotListed) {
+                Toast(app, L"The monthly plan is unavailable in this Store. No purchase was made.");
+            } else {
+                Toast(app, PurchaseMessage(event.outcome));
+            }
+            if (owned && !monthly) {
                 // The license read that follows can still be the old one; the purchase answer wins.
-                licensing.tracker.RecordPurchase(true);
+                licensing.tracker.RecordPurchase(true, event.plan);
                 LOGI("[LICENSE] purchase confirmed: full for the rest of this run%s",
                      licensing.simulated ? "" : "; the license is read again at 2, 10 and 30 s");
                 ApplyLicense(app, licensing.tracker.Current(UnixNow()), false);
@@ -2119,17 +2134,26 @@ void OnLicenseEvents(App& app) {
                                                                                     : "full (no answer yet)");
             }
             const bool thank = licensing.answered && store_license::Unlocked(before, event.answer);
-            licensing.tracker.Record(event.answer);
-            ApplyLicense(app, licensing.tracker.Current(UnixNow()), thank);
+            auto answer = event.answer;
+            const int64_t now = UnixNow();
+            if (answer.unlimitedTrial && !licensing.simulated) {
+                const auto start = store_license::ApplyPreview(answer, app.settings.previewStart, now);
+                if (!SelfTesting(app) && start != app.settings.previewStart) {
+                    app.settings.previewStart = start;
+                    app.settings.Save();
+                }
+            }
+            licensing.tracker.Record(answer);
+            const auto current = licensing.tracker.Current(now);
+            if (current.monthly && !licensing.state.monthly && licensing.answered) {
+                Toast(app, L"Your PhonePort monthly plan is active.");
+            }
+            ApplyLicense(app, current, thank);
         }
     }
 }
 
-// Once a minute: the trial's day count moves on without a new read, and once the trial's
-// end date passes on this PC's clock the Store is asked (every 10 minutes until it answers
-// that the trial is over or that PhonePort was bought). For the first hour after the end date
-// the status bar says "Trial ends today"; then the tracker locks, whatever the Store's active
-// flag says (store_license::kTrialGrace).
+// Check preview expiry and monthly renewal once a minute. Legacy timed trials retain their grace period.
 void OnLicenseTick(App& app) {
     auto& licensing = app.licensing;
     if (!licensing.answered) {
@@ -2137,12 +2161,12 @@ void OnLicenseTick(App& app) {
     }
     const int64_t now = UnixNow();
     if (licensing.tracker.TakeExpiryCheck(now)) {
-        LOGI("[LICENSE] the trial's end date has passed on this PC's clock; asking the Microsoft Store%s",
+        LOGI("[LICENSE] checking expiry or renewal with the Microsoft Store%s",
              licensing.state.kind == store_license::Kind::Inactive ? " whether PhonePort was bought" : "");
         licensing.store.Refresh();
     }
     const store_license::State state = licensing.tracker.Current(now);
-    if (state.kind != licensing.state.kind || state.daysLeft != licensing.state.daysLeft) {
+    if (state.kind != licensing.state.kind || state.daysLeft != licensing.state.daysLeft || state.monthly != licensing.state.monthly) {
         ApplyLicense(app, state, false);
     }
 }
@@ -2158,7 +2182,41 @@ void OnLicenseWaitEnded(App& app) {
     ApplyLicense(app, app.licensing.tracker.Current(UnixNow()), false);  // no answer yet: full
 }
 
-// Help > Buy PhonePort and the unlock panel's button: the Store's own purchase dialog.
+// Never sell a subscription on a finite base license. Windows may refuse
+// to launch an expired trial before the app can check its add-ons.
+std::optional<store_license::Plan> ChoosePlan(App& app) {
+    using store_license::Plan;
+    const auto& last = app.licensing.tracker.last;
+    if (!last || !last->unlimitedTrial) return Plan::Lifetime;
+    const TASKDIALOG_BUTTON choices[] = {
+        {101, L"Monthly · US$4.99 per month\nRenews automatically. Cancel in your Microsoft account."},
+        {102, L"Lifetime · US$49.99 once\nAll features, no recurring charge."},
+    };
+    TASKDIALOGCONFIG config{};
+    config.cbSize = sizeof(config);
+    config.hwndParent = app.window;
+    config.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+    config.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    config.pszWindowTitle = kAppTitle;
+    config.pszMainInstruction = L"Choose a PhonePort plan";
+    config.pszContent = L"Both plans include every feature. The Microsoft Store shows your local price before you pay. "
+                        L"Billing starts when you buy.";
+    config.cButtons = ARRAYSIZE(choices);
+    config.pButtons = choices;
+    config.nDefaultButton = IDCANCEL;
+    int selected = IDCANCEL;
+    const HRESULT result = TaskDialogIndirect(&config, &selected, nullptr, nullptr);
+    if (FAILED(result)) {
+        LOGW("[LICENSE] plan dialog failed (0x%08lX)", result);
+        Toast(app, L"Could not open purchase options.");
+    } else if (selected == 101) {
+        return Plan::Monthly;
+    } else if (selected == 102) {
+        return Plan::Lifetime;
+    }
+    return std::nullopt;
+}
+
 void BuyApp(App& app) {
     const store_license::Kind kind = app.licensing.state.kind;
     if (kind != store_license::Kind::Trial && kind != store_license::Kind::Inactive) {
@@ -2169,7 +2227,12 @@ void BuyApp(App& app) {
         LOGW("[LICENSE] Buy PhonePort ignored: elevated process");
         return;
     }
-    if (!app.licensing.store.Buy()) {
+    const auto plan = ChoosePlan(app);
+    // The modal dialog dispatches events, including a license change.
+    if (!plan || app.licensing.state.kind == store_license::Kind::Full ||
+        (*plan == store_license::Plan::Monthly &&
+         (!app.licensing.tracker.last || !app.licensing.tracker.last->unlimitedTrial))) return;
+    if (!app.licensing.store.Buy(*plan)) {
         Toast(app, L"The Microsoft Store purchase is already open.");
         return;
     }
@@ -3346,6 +3409,11 @@ void OnCommand(App& app, UINT id) {
     case IDM_BUY_APP:
         BuyApp(app);
         break;
+    case IDM_MANAGE_MONTHLY:
+        if (app.licensing.state.monthly && !SelfTesting(app)) {
+            OpenShell(app, L"Microsoft subscriptions", L"https://account.microsoft.com/services");
+        }
+        break;
     case IDM_RATE_APP:
         RateApp(app);
         break;
@@ -3397,7 +3465,7 @@ void UpdateControlUi(App& app) {
     }
     const bool toast=GetTickCount64()<app.toastUntil;
     // Locked, the Bluetooth sentence would only say "disconnected"; say why instead.
-    const std::wstring locked=Locked(app) ? L"The free trial has ended. Mirroring and Bluetooth control are off." : L"";
+    const std::wstring locked=Locked(app) ? L"Choose a plan to resume mirroring and control." : L"";
     // Until Bluetooth control has done anything, an adapter that cannot control a phone is the news.
     const std::wstring adapter=AdapterNotice(app);
     // The rating line: once ever, for 15 s, only on a status bar with nothing more important on it,
@@ -4472,7 +4540,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     app.phoneLabel=L"Pair Bluetooth";
     if(app.licensing.asked){
         // The unlock panel's button; hidden unless the Store says the license is not active.
-        app.controlBuy=CreateWindowExW(0,L"BUTTON",L"Buy in Microsoft Store",WS_CHILD|BS_OWNERDRAW,0,0,1,1,app.window,
+        app.controlBuy=CreateWindowExW(0,L"BUTTON",L"See purchase options",WS_CHILD|BS_OWNERDRAW,0,0,1,1,app.window,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDM_BUY_APP)),instance,nullptr);
         ui::TrackHover(app.controlBuy,ui::kSurface);
         app.controlTrialHelp=CreateWindowExW(0,L"BUTTON",L"Questions? Open PhonePort support",WS_CHILD|BS_OWNERDRAW,0,0,1,1,

@@ -600,7 +600,7 @@ sealed class LicenseState {
     internal string BuyLine() { return CanBuy?BuyWhere:BuyAsAdministrator; }
     // Replaces the setup advice once the trial has ended (main.cpp: a locked receiver keeps
     // AirPlay and Bluetooth off until PhonePort is bought).
-    internal string EndedNext() { return "The free trial has ended. Mirroring and phone control are off until PhonePort is bought. "+BuyLine(); }
+    internal string EndedNext() { return "The free trial or subscription has ended. Mirroring and phone control are off until access resumes. "+BuyLine(); }
 
     // Set by the self-test, which asks a process that has no PhonePort window on purpose.
     internal static bool Quiet;
@@ -622,7 +622,7 @@ sealed class LicenseState {
     // The one fact line for a running trial whose days are known; null otherwise.
     internal string Note() {
         if(Name!="trial" || DaysLeft<0)return null;
-        string left=DaysLeft==0?"The free trial ends today.":"Free trial: "+DaysLeft+(DaysLeft==1?" day left.":" days left.");
+        string left=DaysLeft==0?"Less than 24 hours remain in the free trial.":"Free trial: "+DaysLeft+(DaysLeft==1?" day left.":" days left.");
         return left+" "+BuyLine();
     }
     // Adds license, and for a trial with known days trial_days_left and license_note.
