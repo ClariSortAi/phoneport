@@ -100,7 +100,7 @@ void CheckFreeDownload() {
     auto today = full;
     ReadBase(today, kNow + kDay, kNow + kDay, 0);
     Check(!today.freeBase && !today.baseUnknown && Map(today, kNow).kind == Kind::Full, "no change planned: a full license is a purchase");
-    Check(!LifetimeIsAddOn(today, kNow + 400 * kDay, 0), "no change planned: the app itself is lifetime access");
+    Check(!AppIsFree(kNow + 400 * kDay, 0), "no change planned: the app is never free");
 
     auto buyer = full;
     ReadBase(buyer, freeSince - 1, freeSince - 5 * kDay, freeSince);
@@ -113,7 +113,6 @@ void CheckFreeDownload() {
     Check(Map(fresh, freeSince).kind == Kind::Trial && Map(fresh, freeSince).daysLeft == 3, "free download: three days");
     Check(Map(fresh, freeSince + 3 * kDay).kind == Kind::Inactive, "free download: locked after three days without a plan");
     Check(!Unlocked(Kind::Trial, fresh), "a free download is not thanked as a purchase");
-    Check(LifetimeIsAddOn(fresh, freeSince), "free download: lifetime is the add-on");
 
     auto earlierTrial = full;
     ReadBase(earlierTrial, freeSince + kDay, freeSince - 10 * kDay, freeSince);
@@ -123,8 +122,7 @@ void CheckFreeDownload() {
     auto unlimited = StoreAnswer(true, true, 253402214400);
     ReadBase(unlimited, 0, 0, freeSince);
     Check(!unlimited.freeBase && !unlimited.baseUnknown, "a trial license is left as it is");
-    Check(LifetimeIsAddOn(unlimited, freeSince, freeSince) && !LifetimeIsAddOn(unlimited, freeSince - 1, freeSince),
-          "a trial buys the app before the change and the add-on after it");
+    Check(AppIsFree(freeSince, freeSince) && !AppIsFree(freeSince - 1, freeSince), "free from the date on");
 
     auto unknown = full;
     ReadBase(unknown, 0, 0, freeSince);
@@ -135,24 +133,10 @@ void CheckFreeDownload() {
     ApplyPreview(offlineFree, freeSince, freeSince + 4 * kDay);
     Check(Map(offlineFree, freeSince + 4 * kDay).kind == Kind::Inactive, "no date, known free download: the saved preview stands");
 
-    auto owner = fresh;
-    ReadAddOn(owner, L"phoneport_lifetime_other", true, 0);
-    ReadAddOn(owner, kLifetimeOffer, false, 0);
-    Check(!owner.lifetime, "ignore lookalike or inactive lifetime add-ons");
-    ReadAddOn(owner, kLifetimeOffer, true, 253402214400);
-    const auto state = Map(owner, freeSince + 400 * kDay);
-    Check(state.kind == Kind::Full && !state.monthly, "lifetime add-on: full access without an end");
-    Check(Unlocked(Kind::Inactive, owner), "lifetime add-on: thank-you");
-    ReadAddOn(owner, kMonthlyOffer, true, freeSince + 30 * kDay);
-    Check(!Map(owner, freeSince).monthly, "lifetime wins over a monthly plan");
-    Tracker tracker;
-    tracker.Record(owner);
-    Check(!tracker.TakeExpiryCheck(freeSince + 400 * kDay), "lifetime add-on: no expiry checks");
     auto subscriber = fresh;
     ReadAddOn(subscriber, kMonthlyOffer, true, freeSince + 30 * kDay);
     Check(Map(subscriber, freeSince + 10 * kDay).monthly && Map(subscriber, freeSince + 30 * kDay).kind == Kind::Inactive,
           "free download with the monthly plan: full until it lapses");
-    Check(Map(*ParseSelfTest(L"lifetime", kNow), kNow).kind == Kind::Full, "lifetime self-test");
 }
 
 void CheckMapping() {

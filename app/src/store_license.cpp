@@ -527,7 +527,7 @@ void StoreLicense::Start(HWND window, UINT message, const std::optional<Answer>&
     s.worker = std::thread([state = s.shared] { Impl::Loop(state); });
 }
 
-bool StoreLicense::Buy(Plan plan, bool lifetimeAddOn) {
+bool StoreLicense::Buy(Plan plan) {
     Impl& s = *impl_;
     if (s.buying || (!s.simulated && !s.worker.joinable())) return false;
     s.buying = true;
@@ -548,12 +548,12 @@ bool StoreLicense::Buy(Plan plan, bool lifetimeAddOn) {
     const std::shared_ptr<Shared> state = s.shared;
     try {
         s.EnsureDialogContext();
-        if (plan == Plan::Monthly || lifetimeAddOn) {
+        if (plan == Plan::Monthly) {
             // Store subscriptions are Durable products. Never fall back to the app
             // purchase if the plan is missing, unlisted or has a different period.
             s.addOns = s.purchaseContext.GetAssociatedStoreProductsAsync(
                 std::vector<winrt::hstring>{L"Durable"});
-            s.addOns.Completed([state, plan](const IAsyncOperation<StoreProductQueryResult>& op, AsyncStatus status) {
+            s.addOns.Completed([state](const IAsyncOperation<StoreProductQueryResult>& op, AsyncStatus status) {
                 if (state->quitting.load(std::memory_order_acquire)) return;
                 try {
                     if (status == AsyncStatus::Completed) {
@@ -561,13 +561,8 @@ bool StoreLicense::Buy(Plan plan, bool lifetimeAddOn) {
                         winrt::check_hresult(result.ExtendedError());
                         for (const auto& entry : result.Products()) {
                             const auto product = entry.Value();
-                            if (product.InAppOfferToken() != (plan == Plan::Monthly ? kMonthlyOffer : kLifetimeOffer)) continue;
+                            if (product.InAppOfferToken() != kMonthlyOffer) continue;
                             for (const auto& sku : product.Skus()) {
-                                if (plan == Plan::Lifetime) {
-                                    if (sku.IsSubscription() || sku.IsTrial()) continue;
-                                    state->Offer(product);
-                                    return;
-                                }
                                 if (!sku.IsSubscription()) continue;
                                 const auto terms = sku.SubscriptionInfo();
                                 if (terms && terms.BillingPeriodUnit() == StoreDurationUnit::Month &&
@@ -577,15 +572,15 @@ bool StoreLicense::Buy(Plan plan, bool lifetimeAddOn) {
                                 }
                             }
                         }
-                        LOGW("[STORE] %s plan unavailable or unexpected terms", plan == Plan::Monthly ? "monthly" : "lifetime");
+                        LOGW("[STORE] monthly plan unavailable or unexpected terms");
                         state->PushPurchase(Purchase::NotListed);
                         return;
                     }
-                    LOGW("[STORE] plan lookup ended with status %d", static_cast<int>(status));
+                    LOGW("[STORE] monthly lookup ended with status %d", static_cast<int>(status));
                 } catch (const winrt::hresult_error& error) {
-                    LOGW("[STORE] plan lookup failed (0x%08lX)", Code(error));
+                    LOGW("[STORE] monthly lookup failed (0x%08lX)", Code(error));
                 } catch (const std::exception& error) {
-                    LOGW("[STORE] plan lookup failed (%s)", error.what());
+                    LOGW("[STORE] monthly lookup failed (%s)", error.what());
                 }
                 state->PushPurchase(Purchase::Failed);
             });
@@ -788,7 +783,7 @@ void StoreLicense::Stop() {
             LOGW("[STORE] could not cancel the %s on close", what);
         }
     };
-    cancel(s.addOns, "plan lookup");
+    cancel(s.addOns, "monthly lookup");
     cancel(s.lookup, "purchase");
     cancel(s.request, "purchase");
     cancel(s.rateRequest, "rating");

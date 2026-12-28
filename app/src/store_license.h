@@ -57,8 +57,7 @@ public:
     // window's thread; it does not block. The outcome arrives as a Purchase event; the
     // license is read again after it (at 2, 10 and 30 s after a successful purchase).
     // False when a purchase is already in progress.
-    // `lifetimeAddOn`: sell lifetime access as the add-on, because the app itself is free.
-    bool Buy(Plan plan, bool lifetimeAddOn = false);
+    bool Buy(Plan plan);
     // Opens the Store's rate-and-review dialog for this app, owned by the window
     // (StoreContext.RequestRateAndReviewAppAsync). Call on the window's thread; it does not
     // block. The outcome arrives as a Rating event. Unavailable when no Store context could

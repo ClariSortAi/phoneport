@@ -44,15 +44,11 @@ void ResolveBase(Answer& answer, bool savedFree) {
     answer.acquired = 0;  // the saved preview start applies
 }
 
-bool LifetimeIsAddOn(const Answer& answer, int64_t now, int64_t freeSince) {
-    // Once the app is free, "buying" it would cost nothing and prove nothing.
-    return answer.freeBase || (freeSince > 0 && now >= freeSince);
+bool AppIsFree(int64_t now, int64_t freeSince) {
+    return freeSince > 0 && now >= freeSince;
 }
 
 void ReadAddOn(Answer& answer, const std::wstring& token, bool active, int64_t until) {
-    if (active && token == kLifetimeOffer) {
-        answer.lifetime = true;  // a durable add-on has no end date
-    }
     if (active && token == kMonthlyOffer && until > answer.monthlyUntil && until < kNoExpiry) {
         answer.monthlyUntil = until;
     }
@@ -68,7 +64,7 @@ State Map(const Answer& answer, int64_t now) {
         state.kind = Kind::NotStore;  // registered locally, not installed from the Store
         return state;
     }
-    if (answer.lifetime || (answer.isActive && !answer.isTrial)) {
+    if (answer.isActive && !answer.isTrial) {
         state.kind = Kind::Full;
         return state;
     }
@@ -122,7 +118,7 @@ State Tracker::Current(int64_t now) const {
 }
 
 bool Tracker::TakeExpiryCheck(int64_t now) {
-    if (purchased || !last || !last->fromStore || last->lifetime || (last->isActive && !last->isTrial)) return false;
+    if (purchased || !last || !last->fromStore || (last->isActive && !last->isTrial)) return false;
     const bool renewal = last->monthlyUntil > 0 && last->monthlyUntil <= now + 10 * 60;
     const bool expired = last->monthlyUntil <= now &&
         last->isActive && last->expires > 0 && last->expires < kNoExpiry && now >= last->expires;
@@ -138,7 +134,7 @@ bool Tracker::TakeExpiryCheck(int64_t now) {
 }
 
 bool Unlocked(Kind before, const Answer& answer) {
-    return answer.ok && answer.fromStore && (answer.lifetime || (answer.isActive && !answer.isTrial)) &&
+    return answer.ok && answer.fromStore && answer.isActive && !answer.isTrial &&
            (before == Kind::Trial || before == Kind::Inactive);
 }
 
@@ -166,12 +162,6 @@ std::optional<Answer> ParseSelfTest(const std::wstring& value, int64_t now) {
         answer.isTrial = answer.isActive = answer.unlimitedTrial = true;
         answer.acquired = now;
         answer.expires = now + kPreviewSeconds;
-        return answer;
-    }
-    if (value == L"lifetime") {  // a free download with the lifetime add-on
-        answer.isTrial = answer.isActive = answer.unlimitedTrial = answer.freeBase = true;
-        answer.expires = now - kDay;
-        answer.lifetime = true;
         return answer;
     }
     if (value == L"licensed") {

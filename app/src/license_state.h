@@ -11,13 +11,12 @@ namespace store_license {
 
 enum class Plan { Lifetime, Monthly };
 inline constexpr wchar_t kMonthlyOffer[] = L"phoneport_monthly";
-inline constexpr wchar_t kLifetimeOffer[] = L"phoneport_lifetime";
 
 // When the Store listing changes from a paid app with a trial to a free download, in Unix
-// seconds (UTC). 0: no change is planned, and the app itself is the lifetime purchase.
+// seconds (UTC). 0: no change is planned, and the app itself is still sold on its Store page.
 // A full license acquired before this moment was paid for and stays lifetime access. One
 // acquired at or after it is a free download, which gets the 3-day preview and then needs
-// a plan. Set it no earlier than the moment the price really changes: a purchase of the
+// the monthly plan. Set it no earlier than the moment the price really changes: a purchase of the
 // paid app after this time would not be recognized. See packaging/msix/README.md.
 inline constexpr int64_t kFreeSince = 0;
 
@@ -31,7 +30,6 @@ struct Answer {
     int64_t acquired = 0;       // trial SKU acquisition, or MSIX installation when offline
     bool unlimitedTrial = false;  // Store permits launch even after the local preview ends
     int64_t monthlyUntil = 0;    // only an active, matching add-on can set this
-    bool lifetime = false;       // the lifetime add-on is active
     bool freeBase = false;       // a free download, not a purchase of the once-paid app
     bool baseUnknown = false;    // full license, but the Store gave no date to tell those apart
 };
@@ -47,8 +45,8 @@ void ReadBase(Answer& answer, int64_t fullAcquired, int64_t firstAcquired, int64
 // With no date from the Store, what an earlier read found (saved in the settings) stands.
 // Without one either, the license counts as paid: never lock out someone who may have paid.
 void ResolveBase(Answer& answer, bool savedFree);
-// True when lifetime access is sold as the add-on; otherwise buying the app itself gives it.
-bool LifetimeIsAddOn(const Answer& answer, int64_t now, int64_t freeSince = kFreeSince);
+// True once the app is free: getting it from the Store then costs nothing and proves no purchase.
+bool AppIsFree(int64_t now, int64_t freeSince = kFreeSince);
 void ReadAddOn(Answer& answer, const std::wstring& token, bool active, int64_t until);
 
 enum class Kind {
@@ -100,7 +98,7 @@ struct Tracker {
     bool FromStore() const { return purchased || (last && last->fromStore); }
 };
 
-// True when `answer` should thank the buyer: a real Store answer with lifetime access,
+// True when `answer` should thank the buyer: a real Store answer, active and not a trial,
 // arriving while the app showed a real trial or a locked state.
 bool Unlocked(Kind before, const Answer& answer);
 
@@ -111,7 +109,7 @@ inline bool AllowsService(Kind kind) {
 
 const char* KindName(Kind kind);
 
-// --selftest-license <trial:N|preview|monthly|lapsed|lifetime|expired|overdue|licensed>: the answer the Store would give.
+// --selftest-license <trial:N|preview|monthly|lapsed|expired|overdue|licensed>: the answer the Store would give.
 // N is 1 to 365 days. `overdue` is a trial the Store still calls active a day after its end
 // date. Nothing else is accepted.
 std::optional<Answer> ParseSelfTest(const std::wstring& value, int64_t now);

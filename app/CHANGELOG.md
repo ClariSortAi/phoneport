@@ -2,11 +2,11 @@
 
 ## 1.3.0 (not released)
 
-- PhonePort can become a free download in the Microsoft Store, with monthly and lifetime access both sold inside the app. The change is off in this source: `kFreeSince` in `app/src/license_state.h` is 0, and until a date is set there PhonePort behaves as 1.2.0 does. See [the rollout steps](packaging/msix/README.md#phoneport-130-free-download).
-- Once the date is set: anyone who bought PhonePort before it keeps lifetime access. A copy downloaded after it gets the same 3 days with every feature and then needs a plan. An earlier trial does not start again.
-- Lifetime access can be the add-on `phoneport_lifetime`.
+- The monthly plan is the only plan PhonePort offers. The lifetime choice is gone from the plan window. Anyone who already has lifetime access keeps it.
+- PhonePort can become a free download in the Microsoft Store. The change is off in this source: `kFreeSince` in `app/src/license_state.h` is 0, and until a date is set there a full license always counts as bought. See [the rollout steps](packaging/msix/README.md#phoneport-130-free-download).
+- Once the date is set: anyone who bought PhonePort before it keeps lifetime access. A copy downloaded after it gets the same 3 days with every feature and then needs the monthly plan. An earlier trial does not start again.
 - When the Store cannot say when a full license was acquired, PhonePort treats it as bought, unless an earlier read on this PC found a free download.
-- Checked in software only, with simulated Store answers (`LicenseCheck`). Not tried: a real free download, a real lifetime add-on purchase, and the acquisition date the Store reports for a real earlier buyer.
+- Checked in software only, with simulated Store answers (`LicenseCheck`). Not tried: a real free download, and the acquisition date the Store reports for a real earlier buyer.
 
 ## 1.2.0 (not released)
 
