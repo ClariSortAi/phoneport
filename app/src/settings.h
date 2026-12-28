@@ -43,6 +43,7 @@ struct Settings {
     bool connectedLinkShown = false;
     // The one-time line pointing to Help > Rate PhonePort… (rating.h): mirror sessions with
     // Bluetooth control used so far, and whether the line has been shown.
+    bool freeDownload = false;   // the Store said this copy was a free download, not a purchase
     long long previewStart = 0;  // earliest Store acquisition or install, Unix seconds
     int rateControlSessions = 0;
     bool rateNudgeShown = false;

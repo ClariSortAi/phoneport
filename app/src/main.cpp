@@ -291,7 +291,7 @@ struct App {
     HWND controlBuy = nullptr;     // on the unlock panel
     std::wstring statusLicense;    // right end of the status bar: "Trial: 5 days left"
     bool selfTestLicenseGiven = false;
-    std::wstring selfTestLicense;  // --selftest-license <trial:N|preview|monthly|lapsed|expired|overdue|licensed>
+    std::wstring selfTestLicense;  // --selftest-license <trial:N|preview|monthly|lapsed|lifetime|expired|overdue|licensed>
     // Help > Rate PhonePort… and its one-time status bar line (rating.h).
     rating::Nudge rateNudge;       // from settings.ini, or --selftest-rating
     ULONGLONG rateNudgeUntil = 0;  // the line is up until then; non-zero once it was shown in this run
@@ -2010,7 +2010,7 @@ void InitLicensing(App& app) {
             licensing.asked = true;
             LOGI("[LICENSE] self-test: simulating the Store's answer '%ls'", app.selfTestLicense.c_str());
         } else {
-            LOGW("[LICENSE] --selftest-license needs trial:<1-365>, preview, expired, overdue, licensed, monthly, lapsed or store; no licensing in this run");
+            LOGW("[LICENSE] --selftest-license needs trial:<1-365>, preview, expired, overdue, licensed, monthly, lapsed, lifetime or store; no licensing in this run");
         }
     } else if (!SelfTesting(app) && store_license::HasPackageIdentity()) {
         licensing.asked = true;
@@ -2137,8 +2137,17 @@ void OnLicenseEvents(App& app) {
                 LOGW("[LICENSE] the Store read failed; keeping %s", licensing.answered ? store_license::KindName(before)
                                                                                     : "full (no answer yet)");
             }
-            const bool thank = licensing.answered && store_license::Unlocked(before, event.answer);
             auto answer = event.answer;
+            if (answer.ok && !licensing.simulated && !SelfTesting(app)) {
+                store_license::ResolveBase(answer, app.settings.freeDownload);
+                const bool bought = answer.fromStore && answer.isActive && !answer.isTrial && !answer.baseUnknown;
+                const bool freeDownload = answer.freeBase || (app.settings.freeDownload && !bought);
+                if (freeDownload != app.settings.freeDownload) {
+                    app.settings.freeDownload = freeDownload;
+                    app.settings.Save();
+                }
+            }
+            const bool thank = licensing.answered && store_license::Unlocked(before, answer);
             const int64_t now = UnixNow();
             if (answer.unlimitedTrial && !licensing.simulated) {
                 const auto start = store_license::ApplyPreview(answer, app.settings.previewStart, now);
@@ -2238,7 +2247,9 @@ void BuyApp(App& app) {
     if (!plan || app.licensing.state.kind == store_license::Kind::Full ||
         (*plan == store_license::Plan::Monthly &&
          (!app.licensing.tracker.last || !app.licensing.tracker.last->unlimitedTrial))) return;
-    if (!app.licensing.store.Buy(*plan)) {
+    const auto& last = app.licensing.tracker.last;
+    const bool lifetimeAddOn = last && store_license::LifetimeIsAddOn(*last, UnixNow());
+    if (!app.licensing.store.Buy(*plan, lifetimeAddOn)) {
         Toast(app, L"The Microsoft Store purchase is already open.");
         return;
     }
