@@ -79,6 +79,8 @@ A free app shows no price on its Store button. The Store cannot put a subscripti
 4. Schedule the base price change to **Free** at the chosen moment, in UTC, in a new submission. Update the listing text in the same submission: the Free trial button goes away, so "Choose Free trial" must go too, and so must every mention of lifetime access and US$49.99. Do the same in the README files and on the website. If the change slips, ship a build with a later `kFreeSince` before that date passes.
 5. After the change, check a new account (3 days, then locked), the earlier buyer (still lifetime), an earlier trial (keeps its original end), and a monthly subscriber. Do not use a real checkout without authority to charge the account.
 
+The change was moved forward on 2026-12-28: 1.3.1 carries the earlier `kFreeSince` and goes out in the same submission as the Free price, held until the chosen moment. A copy of 1.3.0 treats a free download made before 2026-12-30 02:00 UTC as bought until it updates.
+
 Copies of 1.2.0 that do not update treat a free license as lifetime access.
 
 ### Store behavior
