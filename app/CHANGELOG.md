@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0 (not released)
+
+- The monthly plan is the only plan PhonePort offers. The lifetime choice is gone from the plan window. Anyone who already has lifetime access keeps it.
+- PhonePort becomes a free download in the Microsoft Store. The change is planned for 2026-12-30 01:00 UTC; `kFreeSince` in `app/src/license_state.h` is one hour later. See [the rollout steps](packaging/msix/README.md#phoneport-130-free-download).
+- Anyone who bought PhonePort before that time keeps lifetime access. A copy downloaded after it gets the same 3 days with every feature and then needs the monthly plan. An earlier trial does not start again.
+- When the Store cannot say when a full license was acquired, PhonePort treats it as bought, unless an earlier read on this PC found a free download.
+- Checked in software only, with simulated Store answers (`LicenseCheck`). Not tried: a real free download, and the acquisition date the Store reports for a real earlier buyer.
+
 ## 1.2.0 (not released)
 
 - Choose monthly or lifetime access beside the trial countdown or in Help > Buy PhonePort. Manage monthly renewal through Microsoft. Existing lifetime purchases continue to work.

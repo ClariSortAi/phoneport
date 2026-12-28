@@ -252,9 +252,16 @@ struct StoreLicense::Impl {
         return true;
     }
 
-    // The unlimited base trial keeps Windows willing to launch the app. The
-    // preview starts at acquisition, even if PhonePort is opened days later.
-    static int64_t TrialStart(Shared& state, const StoreContext& context) {
+    // When this account got the app, as the Store's collection records it. 0: not known.
+    struct Dates {
+        int64_t full = 0;   // earliest full license: a purchase or a free download
+        int64_t first = 0;  // earliest license of any kind, trials included
+    };
+    static Dates AcquiredDates(Shared& state, const StoreContext& context) {
+        Dates dates;
+        const auto earliest = [](int64_t& kept, int64_t found) {
+            if (found > 0 && (kept <= 0 || found < kept)) kept = found;
+        };
         try {
             const auto op = context.GetStoreProductForCurrentAppAsync();
             if (Wait(state, op, std::chrono::seconds(3))) {
@@ -262,20 +269,28 @@ struct StoreLicense::Impl {
                 winrt::check_hresult(result.ExtendedError());
                 if (const auto product = result.Product()) {
                     for (const auto& sku : product.Skus()) {
-                        if (!sku.IsTrial() || !sku.IsInUserCollection()) continue;
+                        if (!sku.IsInUserCollection()) continue;
                         if (const auto data = sku.CollectionData()) {
-                            const auto start = winrt::clock::to_time_t(data.AcquiredDate());
-                            if (start > 0) return start;
+                            const int64_t start = winrt::clock::to_time_t(data.AcquiredDate());
+                            earliest(dates.first, start);
+                            if (!sku.IsTrial()) earliest(dates.full, start);
                         }
                     }
                 }
             }
-            LOGW("[STORE] no trial acquisition date; using package install date");
         } catch (const winrt::hresult_error& error) {
-            LOGW("[STORE] acquisition lookup failed (0x%08lX); using install date", Code(error));
+            LOGW("[STORE] acquisition lookup failed (0x%08lX)", Code(error));
         } catch (const std::exception& error) {
-            LOGW("[STORE] acquisition lookup failed (%s); using install date", error.what());
+            LOGW("[STORE] acquisition lookup failed (%s)", error.what());
         }
+        return dates;
+    }
+
+    // The unlimited base trial keeps Windows willing to launch the app. The
+    // preview starts at acquisition, even if PhonePort is opened days later.
+    static int64_t TrialStart(Shared& state, const StoreContext& context) {
+        if (const int64_t first = AcquiredDates(state, context).first; first > 0) return first;
+        LOGW("[STORE] no trial acquisition date; using package install date");
         try {
             return winrt::clock::to_time_t(winrt::Windows::ApplicationModel::Package::Current().InstalledDate());
         } catch (const winrt::hresult_error& error) {
@@ -311,8 +326,8 @@ struct StoreLicense::Impl {
             const winrt::hstring sku = license.SkuStoreId();
             answer.fromStore = !sku.empty();
             answer.expires = static_cast<int64_t>(winrt::clock::to_time_t(license.ExpirationDate()));
-            // An add-on may outlast the preview. A full app license always wins.
-            if (answer.fromStore && (answer.isTrial || !answer.isActive)) {
+            // An add-on may outlast the preview. A purchase of the app itself always wins.
+            if (answer.fromStore) {
                 for (const auto& entry : license.AddOnLicenses()) {
                     const auto item = entry.Value();
                     ReadAddOn(answer, item.InAppOfferToken().c_str(), item.IsActive(),
@@ -321,7 +336,15 @@ struct StoreLicense::Impl {
             }
             answer.ok = true;
             answer.unlimitedTrial = IsUnlimitedTrial(answer);
-            if (answer.unlimitedTrial) answer.acquired = TrialStart(state, context);
+            if (kFreeSince > 0 && answer.fromStore && answer.isActive && !answer.isTrial) {
+                const Dates dates = AcquiredDates(state, context);
+                ReadBase(answer, dates.full, dates.first);
+                LOGI("[STORE] full license: %s", answer.baseUnknown ? "no acquisition date"
+                                                 : answer.freeBase  ? "free download"
+                                                                    : "bought");
+            } else if (answer.unlimitedTrial) {
+                answer.acquired = TrialStart(state, context);
+            }
             if (!state.quitting.load(std::memory_order_acquire)) {
                 LOGI("[STORE] license: active=%d trial=%d sku=%ls expires=%lld", answer.isActive ? 1 : 0,
                      answer.isTrial ? 1 : 0, sku.empty() ? L"(none)" : sku.c_str(), static_cast<long long>(answer.expires));

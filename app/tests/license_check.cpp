@@ -91,6 +91,54 @@ void CheckPlans() {
     Check(Map(*ParseSelfTest(L"lapsed", kNow), kNow).kind == Kind::Inactive, "lapsed self-test");
 }
 
+// The app after its Store price changes to free: a full license no longer proves a purchase.
+void CheckFreeDownload() {
+    using namespace store_license;
+    const int64_t freeSince = kNow;
+    const auto full = StoreAnswer(true, false, 253402214400);
+
+    auto today = full;
+    ReadBase(today, kNow + kDay, kNow + kDay, 0);
+    Check(!today.freeBase && !today.baseUnknown && Map(today, kNow).kind == Kind::Full, "no change planned: a full license is a purchase");
+    Check(!AppIsFree(kNow + 400 * kDay, 0), "no change planned: the app is never free");
+
+    auto buyer = full;
+    ReadBase(buyer, freeSince - 1, freeSince - 5 * kDay, freeSince);
+    ResolveBase(buyer, true);
+    Check(!buyer.freeBase && Map(buyer, kNow + 400 * kDay).kind == Kind::Full, "bought before the change: lifetime, whatever was saved");
+
+    auto fresh = full;
+    ReadBase(fresh, freeSince, freeSince, freeSince);
+    Check(fresh.freeBase && ApplyPreview(fresh, 0, freeSince) == freeSince, "free download: the preview starts at the download");
+    Check(Map(fresh, freeSince).kind == Kind::Trial && Map(fresh, freeSince).daysLeft == 3, "free download: three days");
+    Check(Map(fresh, freeSince + 3 * kDay).kind == Kind::Inactive, "free download: locked after three days without a plan");
+    Check(!Unlocked(Kind::Trial, fresh), "a free download is not thanked as a purchase");
+
+    auto earlierTrial = full;
+    ReadBase(earlierTrial, freeSince + kDay, freeSince - 10 * kDay, freeSince);
+    ApplyPreview(earlierTrial, 0, freeSince + kDay);
+    Check(Map(earlierTrial, freeSince + kDay).kind == Kind::Inactive, "an earlier trial does not start again as a free download");
+
+    auto unlimited = StoreAnswer(true, true, 253402214400);
+    ReadBase(unlimited, 0, 0, freeSince);
+    Check(!unlimited.freeBase && !unlimited.baseUnknown, "a trial license is left as it is");
+    Check(AppIsFree(freeSince, freeSince) && !AppIsFree(freeSince - 1, freeSince), "free from the date on");
+
+    auto unknown = full;
+    ReadBase(unknown, 0, 0, freeSince);
+    auto offlineFree = unknown;
+    ResolveBase(unknown, false);
+    Check(unknown.baseUnknown && Map(unknown, kNow + 400 * kDay).kind == Kind::Full, "no date and nothing saved: never locked");
+    ResolveBase(offlineFree, true);
+    ApplyPreview(offlineFree, freeSince, freeSince + 4 * kDay);
+    Check(Map(offlineFree, freeSince + 4 * kDay).kind == Kind::Inactive, "no date, known free download: the saved preview stands");
+
+    auto subscriber = fresh;
+    ReadAddOn(subscriber, kMonthlyOffer, true, freeSince + 30 * kDay);
+    Check(Map(subscriber, freeSince + 10 * kDay).monthly && Map(subscriber, freeSince + 30 * kDay).kind == Kind::Inactive,
+          "free download with the monthly plan: full until it lapses");
+}
+
 void CheckMapping() {
     Check(Map(StoreAnswer(true, false, 253402214400), kNow).kind == Kind::Full, "active full license: full");
     Check(Map(StoreAnswer(true, false, 0), kNow).kind == Kind::Full, "active full license without expiry: full");
@@ -452,6 +500,7 @@ void CheckHelpLinks() {
 
 int main() {
     CheckPlans();
+    CheckFreeDownload();
     CheckMapping();
     CheckSelfTestParser();
     CheckTracker();

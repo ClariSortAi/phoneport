@@ -12,6 +12,14 @@ namespace store_license {
 enum class Plan { Lifetime, Monthly };
 inline constexpr wchar_t kMonthlyOffer[] = L"phoneport_monthly";
 
+// When the Store listing changes from a paid app with a trial to a free download, in Unix
+// seconds (UTC). 0: no change is planned, and the app itself is still sold on its Store page.
+// A full license acquired before this moment was paid for and stays lifetime access. One
+// acquired at or after it is a free download, which gets the 3-day preview and then needs
+// the monthly plan. Set it no earlier than the moment the price really changes: a purchase of the
+// paid app after this time would not be recognized. See packaging/msix/README.md.
+inline constexpr int64_t kFreeSince = 1798596000;  // 2026-12-30T02:00:00Z, an hour after the planned change
+
 // The fields of Windows.Services.Store.StoreAppLicense the receiver uses.
 struct Answer {
     bool ok = false;         // the Store returned a license; false when the call threw or timed out
@@ -22,12 +30,23 @@ struct Answer {
     int64_t acquired = 0;       // trial SKU acquisition, or MSIX installation when offline
     bool unlimitedTrial = false;  // Store permits launch even after the local preview ends
     int64_t monthlyUntil = 0;    // only an active, matching add-on can set this
+    bool freeBase = false;       // a free download, not a purchase of the once-paid app
+    bool baseUnknown = false;    // full license, but the Store gave no date to tell those apart
 };
 
 constexpr int64_t kPreviewSeconds = 3 * 24 * 60 * 60;
 // Keep the earliest observed start so a package update cannot restart the preview.
 int64_t ApplyPreview(Answer& answer, int64_t savedStart, int64_t now);
 bool IsUnlimitedTrial(const Answer& answer);
+// Sorts a full license by the date it was acquired (0 when the Store did not say) and the
+// earliest date this account got any license of the app. Only a known date at or after
+// `freeSince` makes it a free download.
+void ReadBase(Answer& answer, int64_t fullAcquired, int64_t firstAcquired, int64_t freeSince = kFreeSince);
+// With no date from the Store, what an earlier read found (saved in the settings) stands.
+// Without one either, the license counts as paid: never lock out someone who may have paid.
+void ResolveBase(Answer& answer, bool savedFree);
+// True once the app is free: getting it from the Store then costs nothing and proves no purchase.
+bool AppIsFree(int64_t now, int64_t freeSince = kFreeSince);
 void ReadAddOn(Answer& answer, const std::wstring& token, bool active, int64_t until);
 
 enum class Kind {

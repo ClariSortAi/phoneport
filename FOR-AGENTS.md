@@ -4,7 +4,7 @@ Set up PhonePort (formerly AirWindows), pair the user's iPhone, then prove that 
 
 AirPlay supplies the picture; the PC's Bluetooth adapter sends mouse and keyboard input. No iPhone app, ESP32 or phone-to-PC cable is required.
 
-PhonePort 1.2.0 comes from the Microsoft Store with a 3-day free trial from download, then monthly or lifetime access. A PC that already runs an older ZIP build (0.3.1-rc.5 or earlier) is covered in [Older builds](#older-builds).
+PhonePort 1.3.0 comes from the Microsoft Store. Every feature works for 3 days from download; after that it needs the monthly plan, bought inside PhonePort. A PC that already runs an older ZIP build (0.3.1-rc.5 or earlier) is covered in [Older builds](#older-builds).
 
 ## 1. Check the essentials
 
@@ -44,7 +44,7 @@ Open the listing in the Store app:
 Start-Process 'ms-windows-store://pdp/?productid=9N62X9J9KVT8'
 ```
 
-The same listing is on the web at https://apps.microsoft.com/detail/9N62X9J9KVT8. Ask the user to start the free trial (or buy) on that page and wait for the install to finish. The Store, not PhonePort, shows the price and takes payment. Then confirm the install and its two commands:
+The same listing is on the web at https://apps.microsoft.com/detail/9N62X9J9KVT8. Ask the user to get PhonePort on that page and wait for the install to finish. The Store, not PhonePort, shows the price and takes payment. Then confirm the install and its two commands:
 
 ```powershell
 Get-AppxPackage -Name GraniteAi.PhonePort | Select-Object Name, Version, PackageFamilyName
@@ -69,7 +69,7 @@ iosctl --list
 
 `iosctl --list` prints one JSON line per receiver. Record the `pid` of the intended one as `$receiverPid`; take it again after any restart.
 
-Keep the window visible. It has one button row: the phone button (pair, choose a phone, disconnect), Home, Screenshot, Record, Full screen and Menu, with a status bar at the bottom. A first launch also opens a setup guide beside the picture that ticks off the steps below as they happen. During the three-day trial the status bar shows the days left and a **View plans** button. Menu > Help > Buy PhonePort… also shows the available plans. When access ends, PhonePort shows a **See purchase options** button and a **Questions? Open PhonePort support** link. Mirroring and Bluetooth control stay off until they buy. While PhonePort runs as administrator, the panel has no Buy button and the menu no Buy item, because the Microsoft Store does not sell to an app running as administrator; the panel tells the user to start PhonePort without administrator rights.
+Keep the window visible. It has one button row: the phone button (pair, choose a phone, disconnect), Home, Screenshot, Record, Full screen and Menu, with a status bar at the bottom. A first launch also opens a setup guide beside the picture that ticks off the steps below as they happen. During the three-day trial the status bar shows the days left and a **View plan (View plans in 1.2.0)** button. Menu > Help > Buy PhonePort… also shows the available plans. When access ends, PhonePort shows a **See purchase options** button and a **Questions? Open PhonePort support** link. Mirroring and Bluetooth control stay off until they buy. While PhonePort runs as administrator, the panel has no Buy button and the menu no Buy item, because the Microsoft Store does not sell to an app running as administrator; the panel tells the user to start PhonePort without administrator rights.
 
 From 1.0.5, `iosctl --doctor`, the `status` command and the MCP tool `phoneport_status` report the licence state as `license`: `full` (bought), `trial`, `trial_ended`, `no_store_licence` (not a Store copy) or `unknown` (an older receiver, or no Store answer yet). For a trial with known days they add `trial_days_left` and `license_note`, one line with the days left and where the Buy item is. Tell the user these facts as the tool returns them. Do not add prices, offers or other sales wording. When `license` is `trial_ended`, stop sending input and tell the user what the result's `next` says: the trial has ended, mirroring and control are off until PhonePort is bought, and where to buy. See [the licence fields](app/tools/iosctl/README.md#licence-state).
 

@@ -1,5 +1,7 @@
 #include "license_state.h"
 
+#include <algorithm>
+
 namespace store_license {
 namespace {
 
@@ -22,6 +24,28 @@ int64_t ApplyPreview(Answer& answer, int64_t savedStart, int64_t now) {
 bool IsUnlimitedTrial(const Answer& answer) {
     return answer.ok && answer.fromStore && answer.isActive && answer.isTrial &&
            (answer.expires >= kNoExpiry || answer.expires <= 0);
+}
+
+void ReadBase(Answer& answer, int64_t fullAcquired, int64_t firstAcquired, int64_t freeSince) {
+    if (freeSince <= 0 || !answer.ok || !answer.fromStore || !answer.isActive || answer.isTrial) return;
+    if (fullAcquired <= 0) {
+        answer.baseUnknown = true;
+        return;
+    }
+    if (fullAcquired < freeSince) return;  // bought while the app was paid
+    // From here on a free download is the unlimited base trial under another name.
+    answer.freeBase = answer.isTrial = answer.unlimitedTrial = true;
+    answer.acquired = firstAcquired > 0 ? std::min(firstAcquired, fullAcquired) : fullAcquired;
+}
+
+void ResolveBase(Answer& answer, bool savedFree) {
+    if (!answer.baseUnknown || !savedFree) return;
+    answer.freeBase = answer.isTrial = answer.unlimitedTrial = true;
+    answer.acquired = 0;  // the saved preview start applies
+}
+
+bool AppIsFree(int64_t now, int64_t freeSince) {
+    return freeSince > 0 && now >= freeSince;
 }
 
 void ReadAddOn(Answer& answer, const std::wstring& token, bool active, int64_t until) {

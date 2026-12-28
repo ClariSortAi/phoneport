@@ -61,13 +61,25 @@ Agent runbook for the Store package: assets, packaging, local registration, the 
 
    Mirror, control and record your iPhone from Windows. Includes every PhonePort feature. Microsoft bills you monthly until you cancel. Manage recurring billing at https://account.microsoft.com/services.
 
-3. Start an app update. Keep the existing identity and paid app. Set Pricing and availability > Base price to **US$49.99** (lifetime), review local prices and remove conflicting scheduled prices. Set Free trial to **Unlimited** with no end date. Never change the app to Free. Publish the app package and base offer together. Older builds cannot enforce this preview. [Store trial options](https://learn.microsoft.com/windows/apps/publish/publish-your-app/msix/price-and-availability#free-trial).
+3. Start an app update. Keep the existing identity and paid app. Set Pricing and availability > Base price to **US$49.99** (lifetime), review local prices and remove conflicting scheduled prices. Set Free trial to **Unlimited** with no end date. Never change the app to Free with 1.2.0: it treats every full license as bought, so everyone would get lifetime access. See the 1.3.0 steps. Publish the app package and base offer together. Older builds cannot enforce this preview. [Store trial options](https://learn.microsoft.com/windows/apps/publish/publish-your-app/msix/price-and-availability#free-trial).
 4. Upload the checked MSIX, update every listing and replace any artwork advertising the old terms. Suggested listing copy follows.
 
    Choose Free trial to try every feature for 3 days from download. The trial ends without a charge. In PhonePort, choose Help > Buy PhonePort for US$4.99 per month or US$49.99 once for lifetime access. Microsoft shows your local price at checkout. Monthly plans renew automatically until canceled. Choose Help > Manage subscription to stop renewal. Existing lifetime owners keep access.
 
 5. Certification notes. The Store trial keeps the app launchable for subscribers. PhonePort grants 72 hours of mirroring, recording and control from Store trial acquisition, falling back to Windows installation time and the earliest locally observed start if the dates are unavailable. After that, only the purchase and help experience remains until a plan is active. The monthly add-on has no additional trial. A legacy finite trial keeps its existing date and lifetime checkout. A monthly sale on that license could strand a subscriber behind a Windows launch block.
 6. Verify a Store-installed build with a fresh account, an existing purchaser and a subscriber. Check trial time from download, plan selection, cancellation of checkout, localized price and period, an app restart past 72 hours, subscription expiry and renewal, and restoration after reinstall. Do not use a real checkout without authority to charge the account. Confirm the updated catalog and monthly checkout before deploying website pricing. Do not switch the base trial back to a finite duration while subscriptions are outstanding.
+
+### PhonePort 1.3.0 free download
+
+A free app shows no price on its Store button. The Store cannot put a subscription price on that button, because subscriptions are sold only inside apps. Each step below that submits or changes a price needs the owner's approval.
+
+1. Choose the moment the app becomes free, in UTC, far enough ahead for certification and for step 3. Set `kFreeSince` in `app/src/license_state.h` to that moment plus one hour. The hour covers Store delay: someone who pays during it keeps lifetime access. So does someone who downloads for free during it. Never set it earlier than the real change, because the app would not recognize a purchase made after it.
+2. Build and submit 1.3.0 with the app still paid. Until the date, lifetime access is still sold on the Store page but not in the app.
+3. With 1.3.0 published and still paid, install it from the Store on an account that owns PhonePort and on a trial account. A [promotional code](https://learn.microsoft.com/windows/apps/publish/generate-promotional-codes) should give a test account a full license without a payment. The log must say `[STORE] full license: bought` for the owner. If it says `no acquisition date`, stop: the date check does not work as expected.
+4. Schedule the base price change to **Free** at the chosen moment, in UTC, in a new submission. Update the listing text in the same submission: the Free trial button goes away, so "Choose Free trial" must go too, and so must every mention of lifetime access and US$49.99. Do the same in the README files and on the website. If the change slips, ship a build with a later `kFreeSince` before that date passes.
+5. After the change, check a new account (3 days, then locked), the earlier buyer (still lifetime), an earlier trial (keeps its original end), and a monthly subscriber. Do not use a real checkout without authority to charge the account.
+
+Copies of 1.2.0 that do not update treat a free license as lifetime access.
 
 ### Store behavior
 
