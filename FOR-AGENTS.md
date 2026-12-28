@@ -4,7 +4,7 @@ Set up PhonePort (formerly AirWindows), pair the user's iPhone, then prove that 
 
 AirPlay supplies the picture; the PC's Bluetooth adapter sends mouse and keyboard input. No iPhone app, ESP32 or phone-to-PC cable is required.
 
-PhonePort 1.2.0 comes from the Microsoft Store with a 3-day free trial from download, then monthly or lifetime access. A PC that already runs an older ZIP build (0.3.1-rc.5 or earlier) is covered in [Older builds](#older-builds).
+PhonePort 1.3.0 comes from the Microsoft Store. Every feature works for 3 days from download; after that it needs the monthly plan, bought inside PhonePort. A PC that already runs an older ZIP build (0.3.1-rc.5 or earlier) is covered in [Older builds](#older-builds).
 
 ## 1. Check the essentials
 
@@ -44,7 +44,7 @@ Open the listing in the Store app:
 Start-Process 'ms-windows-store://pdp/?productid=9N62X9J9KVT8'
 ```
 
-The same listing is on the web at https://apps.microsoft.com/detail/9N62X9J9KVT8. Ask the user to start the free trial (or buy) on that page and wait for the install to finish. The Store, not PhonePort, shows the price and takes payment. Then confirm the install and its two commands:
+The same listing is on the web at https://apps.microsoft.com/detail/9N62X9J9KVT8. Ask the user to get PhonePort on that page and wait for the install to finish. The Store, not PhonePort, shows the price and takes payment. Then confirm the install and its two commands:
 
 ```powershell
 Get-AppxPackage -Name GraniteAi.PhonePort | Select-Object Name, Version, PackageFamilyName
