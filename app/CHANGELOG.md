@@ -1,6 +1,10 @@
 # Changelog
 
-## 1.3.0 (not released)
+## 1.3.1 (not released)
+
+- The change to a free download moves forward to 2026-12-29 03:00 UTC, and `kFreeSince` to 04:00 UTC. The free price is submitted together with this version, so Microsoft reviews both once. Nothing else changes from 1.3.0. Seen on 2026-12-28: for a real full license, the Store reported its acquisition date (2026-12-02), asked under the installed package's identity. Not tried: a real free download.
+
+## 1.3.0 (2026-12-28)
 
 - The monthly plan is the only plan PhonePort offers. The lifetime choice is gone from the plan window. Anyone who already has lifetime access keeps it.
 - PhonePort becomes a free download in the Microsoft Store. The change is planned for 2026-12-30 01:00 UTC; `kFreeSince` in `app/src/license_state.h` is one hour later. See [the rollout steps](packaging/msix/README.md#phoneport-130-free-download).

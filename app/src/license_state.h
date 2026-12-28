@@ -18,7 +18,7 @@ inline constexpr wchar_t kMonthlyOffer[] = L"phoneport_monthly";
 // acquired at or after it is a free download, which gets the 3-day preview and then needs
 // the monthly plan. Set it no earlier than the moment the price really changes: a purchase of the
 // paid app after this time would not be recognized. See packaging/msix/README.md.
-inline constexpr int64_t kFreeSince = 1798596000;  // 2026-12-30T02:00:00Z, an hour after the planned change
+inline constexpr int64_t kFreeSince = 1798516800;  // 2026-12-29T04:00:00Z, an hour after the planned change
 
 // The fields of Windows.Services.Store.StoreAppLicense the receiver uses.
 struct Answer {

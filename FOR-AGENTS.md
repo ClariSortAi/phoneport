@@ -4,7 +4,7 @@ Set up PhonePort (formerly AirWindows), pair the user's iPhone, then prove that 
 
 AirPlay supplies the picture; the PC's Bluetooth adapter sends mouse and keyboard input. No iPhone app, ESP32 or phone-to-PC cable is required.
 
-PhonePort 1.3.0 comes from the Microsoft Store. Every feature works for 3 days from download; after that it needs the monthly plan, bought inside PhonePort. A PC that already runs an older ZIP build (0.3.1-rc.5 or earlier) is covered in [Older builds](#older-builds).
+PhonePort 1.3.1 comes from the Microsoft Store. Every feature works for 3 days from download; after that it needs the monthly plan, bought inside PhonePort. A PC that already runs an older ZIP build (0.3.1-rc.5 or earlier) is covered in [Older builds](#older-builds).
 
 ## 1. Check the essentials
 
