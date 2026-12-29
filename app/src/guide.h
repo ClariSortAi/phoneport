@@ -1,37 +1,13 @@
-// The setup guide: a panel docked beside the picture that walks a new user
-// from "on the network" to "controlling the phone". Each step ticks itself off
-// when the receiver sees it happen, so the panel never asks "did that work?".
+// The setup guide sits beside the picture. The user confirms the settings
+// PhonePort cannot see. Connection events advance the rest of the guide.
 #pragma once
 
 #include <windows.h>
 
 #include <memory>
-#include <string>
-#include <vector>
 
+#include "guide_steps.h"
 #include "help_link.h"
-
-struct GuideState {
-    std::wstring receiverName;
-    std::wstring addresses;            // empty while the PC has no network
-    bool mirroring = false;
-    std::wstring mirrorDevice;         // name the mirroring device reports
-    bool pairingOpen = false;          // the PC is visible in the phone's Bluetooth list
-    std::vector<std::wstring> phones;  // paired phones that can be chosen
-    std::wstring boundPhone;           // display name of the selected phone, if any
-    bool chosen = false;               // one of them is selected
-    bool ready = false;                // and it is the phone being mirrored
-    bool controlled = false;           // the user has clicked or typed on the phone
-    std::wstring bluetoothStatus;      // the status line, repeated under the pairing step
-    std::wstring terms;                // Store builds during the trial: what PhonePort costs after it
-    std::wstring adapterProblem;       // the Bluetooth adapter cannot control a phone: why, in full
-    std::wstring networkNote;          // about a Public network that may hide this PC; empty when none
-    bool networkBlocking = false;      // the firewall shows no network lets the iPhone in: step 1 is not done
-    bool packaged = false;             // installed from the MSIX package, whose firewall rules exist already
-    bool firewallReady = false;        // Windows Firewall lets PhonePort in on every connected network
-
-    bool operator==(const GuideState& other) const;
-};
 
 class Guide {
 public:
@@ -62,8 +38,8 @@ public:
     HWND Window() const;
     // Fonts stay owned by the caller and must outlive the panel or be replaced first.
     void SetFonts(HFONT text, HFONT bold, HFONT title, HFONT icons);
-    void Update(const GuideState& state);
-    // True once every step is ticked.
+    void Update(const GuideState& state, bool restart = false);
+    // True after the user verifies a click on the connected iPhone.
     bool Complete() const;
 
     // Panel width for `reference`'s DPI.

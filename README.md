@@ -22,13 +22,14 @@ Setting this up with Claude Code or Codex? Give it [FOR-AGENTS.md](FOR-AGENTS.md
 
 You need a 64-bit Windows 11 PC, an iPhone on the same reachable network, and a Bluetooth adapter that supports BLE peripheral mode. The native control path has been tested on Windows 11 with a MediaTek adapter. Mirroring also supports iPad and Mac senders; Bluetooth input has been tested with an iPhone.
 
-The setup guide beside the picture walks through these steps and ticks each one off as it happens:
+The setup guide opens beside the picture. You can start it again from **Menu > Help > Setup guide**.
 
-1. Connect the PC to the same network as the iPhone, and make sure Windows treats it as a Private network. The Store install lets PhonePort through Windows Firewall on private networks.
-2. On the iPhone, open Control Center > Screen Mirroring and choose the receiver name shown in PhonePort.
-3. Turn on Settings > Accessibility > Touch > AssistiveTouch.
-4. In PhonePort, click the phone button, which reads **Pair Bluetooth** at first. Pair the PC from the iPhone's main Settings > Bluetooth screen, then click the phone button again and choose the phone.
-5. Click a control inside the mirrored phone. You can now use the mouse and keyboard there.
+1. On your iPhone, open **Settings > Wi-Fi**. Join the network your PC uses. A wired PC works too. In PhonePort, click **I’m on the same network**.
+2. Swipe down from the top-right corner to open Control Center. On an iPhone with a Home button, swipe up from the bottom. Tap **Screen Mirroring** (two overlapping rectangles) and choose the name shown in PhonePort. When the picture appears, you can choose **Just mirror my screen** or continue to set up control.
+3. On the iPhone, open **Settings > Accessibility > Touch > AssistiveTouch**. Turn on the switch at the top. In PhonePort, click **AssistiveTouch is on**.
+4. Go back to **Settings > Bluetooth** on the iPhone. Turn Bluetooth on and leave this screen open. On the PC, click **Pair Bluetooth**.
+5. On the iPhone, tap this PC under **Other Devices**. If the codes match, tap **Pair** on the iPhone and click **Yes** in Windows.
+6. Choose your iPhone in PhonePort. When it connects, return to the main Settings screen on your iPhone. Use your PC mouse to click **General** in the picture. Tell the guide whether it opened.
 
 The app remembers each Bluetooth phone you choose and the AirPlay sender it belongs to. With more than one iPhone paired, control follows whichever of them is mirroring. Run one receiver at a time. Pairing details and recovery steps are in [Native control](app/NATIVE-CONTROL.md).
 

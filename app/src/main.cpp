@@ -1601,7 +1601,7 @@ NetworkCard LayoutNetworkCard(const App& app, HDC dc, HFONT font, const RECT& id
     NetworkCard layout;
     const HWND window = app.window;
     std::wstring words = NetworkNotice(app);
-    if (app.fullscreen || app.hasPicture || Locked(app) || words.empty() ||
+    if (app.fullscreen || app.guideOpen || app.hasPicture || Locked(app) || words.empty() ||
         idle.bottom - idle.top < Scale(window, 330) || idle.right - idle.left < Scale(window, 300)) {
         return layout;
     }
@@ -1747,6 +1747,9 @@ void PaintIdle(App& app, HDC target, const RECT& client) {
         } else if (app.addresses.empty() && !SelfTesting(app)) {
             status = L"Waiting for a network connection";
             statusColor = ui::kWarn;
+        } else if (network_check::Advise(app.network).notice == network_check::Notice::Hard) {
+            status = L"Check this PC’s network settings";
+            statusColor = ui::kWarn;
         } else {
             status = L"Ready to mirror";
         }
@@ -1755,18 +1758,23 @@ void PaintIdle(App& app, HDC target, const RECT& client) {
             DrawLine(dc, bodyFont, ui::kWarn, app.notice, area, Scale(app.window, 22));
         }
 
-        DrawLine(dc, bodyFont, ui::kTextDim,
-                 L"On your iPhone, iPad or Mac, open Control Center, tap Screen Mirroring and choose “" +
-                     app.settings.serverName + L"”.",
-                 area, Scale(app.window, 22));
+        if (app.guideOpen && !app.fullscreen) {
+            DrawLine(dc, bodyFont, ui::kTextDim,
+                     L"Follow the steps on the right to see your iPhone screen here.", area, 0);
+        } else {
+            DrawLine(dc, bodyFont, ui::kTextDim,
+                     L"On your iPhone, iPad or Mac, open Control Center, tap Screen Mirroring and choose “" +
+                         app.settings.serverName + L"”.",
+                     area, Scale(app.window, 22));
 
-        // With no network the receiver keeps running and joins one when it appears.
-        const VideoQuality& quality = FindVideoQuality(app.settings.videoQuality);
-        const std::wstring details =
-            (app.addresses.empty() ? std::wstring(L"No network yet") : app.addresses) + L"  ·  port " +
-            std::to_wstring(app.server.Port()) + L"  ·  up to " + std::to_wstring(quality.width) + L" × " +
-            std::to_wstring(quality.height) + L" at " + std::to_wstring(app.settings.maxFps) + L" fps";
-        DrawLine(dc, smallFont, ui::kTextFaint, details, area, 0);
+            // With no network the receiver keeps running and joins one when it appears.
+            const VideoQuality& quality = FindVideoQuality(app.settings.videoQuality);
+            const std::wstring details =
+                (app.addresses.empty() ? std::wstring(L"No network yet") : app.addresses) + L"  ·  port " +
+                std::to_wstring(app.server.Port()) + L"  ·  up to " + std::to_wstring(quality.width) + L" × " +
+                std::to_wstring(quality.height) + L" at " + std::to_wstring(app.settings.maxFps) + L" fps";
+            DrawLine(dc, smallFont, ui::kTextFaint, details, area, 0);
+        }
     }
 
     BitBlt(target, client.left, client.top, width, height, dc, 0, 0, SRCCOPY);
@@ -2660,11 +2668,11 @@ GuideState MakeGuideState(const App& app) {
         if (peer.token == state.bound) {
             guide.boundPhone = label;
         }
-        guide.phones.push_back(label);
+        guide.phones.push_back(peer.elsewhere ? label + L" (a different iPhone)" : label);
     }
     guide.chosen = !state.bound.empty();
     guide.ready = state.ready;
-    guide.controlled = app.settings.setupControlled;
+    guide.waiting = state.waiting;
     guide.bluetoothStatus = state.ready ? std::wstring() : Utf8ToWide(state.message);
     if (app.licensing.state.kind == store_license::Kind::Trial) {
         const int days = app.licensing.state.daysLeft;
@@ -2948,7 +2956,7 @@ void SetGuideOpen(App& app, bool open) {
     }
     ResizeForSide(app, wasSide);
     if (open) {
-        app.guide.Update(MakeGuideState(app));
+        app.guide.Update(MakeGuideState(app), true);
     }
     RefreshNotifyPanel(app);
     RelayoutWindow(app);
@@ -3229,10 +3237,14 @@ void OnCommand(App& app, UINT id) {
         else app.control.RejectInput("Home is available while the selected iPhone is visibly mirroring.");
         return;
     }
+    if (id==kPairControl || (id==kPeerControl && PhoneButtonPairs(app))) {
+        // A beginner can reach pairing from the toolbar after closing the guide.
+        if (!app.settings.setupControlled && !app.guideOpen) SetGuideOpen(app, true);
+        app.control.Pair();
+        return;
+    }
     if (id==kPeerControl) {
-        // With nothing paired and nothing pairing there is one thing to do, so do it.
-        if (PhoneButtonPairs(app)) app.control.Pair();
-        else ShowPhoneMenu(app);
+        ShowPhoneMenu(app);
         return;
     }
     if (id>=static_cast<UINT>(kPeerFirst) && id<=static_cast<UINT>(kPeerLast)) {
@@ -3240,7 +3252,6 @@ void OnCommand(App& app, UINT id) {
         if(index<app.controlPeers.size()) app.control.Bind(app.controlPeers[index].token);
         return;
     }
-    if (id==kPairControl) { app.control.Pair(); return; }
     if (id==kDisconnectControl) { app.control.Disconnect(); return; }
     if (id==kBindControl) {
         // Kept for scripts that post it: connect the only phone, or reconnect the chosen one.
@@ -3543,6 +3554,7 @@ void UpdateControlUi(App& app) {
     const bool connected=now<app.connectedLineUntil;
     const std::wstring text=toast ? app.toast : !locked.empty() ? locked : state.focused ? L"Controlling iPhone - click elsewhere to return"
         : connected ? std::wstring(kConnectedText) : nudge ? std::wstring(kRateNudgeText) : !adapter.empty() ? adapter
+        : app.guideOpen && state.message == "Bluetooth control disconnected" ? L"Bluetooth is optional for screen mirroring."
         : Utf8ToWide(state.message);
     const std::wstring detail=StatusDetail(app);
     const std::wstring clock=RecordClock(app);

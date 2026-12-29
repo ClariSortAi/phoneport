@@ -1,6 +1,12 @@
 # Changelog
 
-## 1.3.1 (not released)
+## 1.3.2 (2026-12-29)
+
+- Fixed a crash when an iPhone started mirroring on Windows systems that use packet timestamps. PhonePort now initializes the AirPlay clock before accepting a connection.
+- The setup guide shows one task at a time. Start with Wi-Fi and Screen Mirroring. For mouse and keyboard control, follow the iPhone steps for AssistiveTouch and Bluetooth, compare the pairing codes and test a click. Choose **Just mirror my screen** to skip control.
+- Reopen **Menu > Help > Setup guide** to review the steps at any time. Saved pairings stay in place.
+
+## 1.3.1 (2026-12-29)
 
 - The change to a free download moves forward to 2026-12-29 03:00 UTC, and `kFreeSince` to 04:00 UTC. The free price is submitted together with this version, so Microsoft reviews both once. Nothing else changes from 1.3.0. Seen on 2026-12-28: for a real full license, the Store reported its acquisition date (2026-12-02), asked under the installed package's identity. Not tried: a real free download.
 

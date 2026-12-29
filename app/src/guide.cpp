@@ -7,8 +7,8 @@
 namespace {
 
 constexpr wchar_t kGuideClass[] = L"AirWindowsGuide";
-constexpr int kSteps = 5;
 constexpr int kCloseButton = 1, kPairButton = 2, kDoneButton = 3, kNetworkButton = 4, kPhoneButton = 10;
+constexpr int kNextButton = 5, kBackButton = 6;
 constexpr int kHelpButton = 20;  // one per Guide::Help place, in order
 constexpr int kHelpPlaces = static_cast<int>(Guide::Help::Count);
 constexpr wchar_t kHelpLabel[] = L"Get help with this step";
@@ -23,7 +23,6 @@ struct TextBlock {
 struct Badge {
     int centerX, centerY;
     int number;
-    bool done, current;
 };
 
 struct ButtonSlot {
@@ -37,7 +36,7 @@ bool GuideState::operator==(const GuideState& other) const {
     return receiverName == other.receiverName && addresses == other.addresses && mirroring == other.mirroring &&
            mirrorDevice == other.mirrorDevice && pairingOpen == other.pairingOpen && phones == other.phones &&
            boundPhone == other.boundPhone && chosen == other.chosen && ready == other.ready &&
-           controlled == other.controlled && bluetoothStatus == other.bluetoothStatus && terms == other.terms &&
+           waiting == other.waiting && bluetoothStatus == other.bluetoothStatus && terms == other.terms &&
            adapterProblem == other.adapterProblem && networkNote == other.networkNote &&
            networkBlocking == other.networkBlocking && packaged == other.packaged &&
            firewallReady == other.firewallReady;
@@ -46,6 +45,7 @@ bool GuideState::operator==(const GuideState& other) const {
 struct Guide::Impl {
     HWND window = nullptr;
     HWND closeButton = nullptr, pairButton = nullptr, doneButton = nullptr, networkButton = nullptr;
+    HWND nextButton = nullptr, backButton = nullptr;
     HWND phoneButtons[Guide::kMaxPhones] = {};
     HWND helpButtons[kHelpPlaces] = {};  // support links; none when commands.firstHelp is 0
     Guide::Commands commands;
@@ -54,7 +54,10 @@ struct Guide::Impl {
     std::vector<TextBlock> blocks;
     std::vector<Badge> badges;
     std::vector<ButtonSlot> buttons;
-    bool done[kSteps] = {};
+    GuideProgress progress;
+    GuidePage page = GuidePage::Network;
+    std::wstring pcName;
+    int stepNumber = 0, stepCount = 0, progressY = 0;
     int scrollY = 0;
     int contentHeight = 0;
     bool layingOut = false;
@@ -112,189 +115,183 @@ struct Guide::Impl {
         return measured.bottom - y;
     }
 
-    // Works out where every line, badge and button goes for the current state.
-    // Painting then only draws what was laid out here.
-    void Relayout() {
-        if (!window || !text || layingOut) {
-            return;
+    // One task fills the panel. The numbered lines are taps or clicks, in order.
+    int LayoutPage(HDC dc, int width) {
+        const int margin = Dip(20);
+        const int full = std::max(Dip(120), width - margin * 2);
+        const int indent = Dip(32);
+        int y = Dip(18);
+        const auto line = [&](const std::wstring& words, COLORREF color = ui::kTextDim) {
+            if (!words.empty()) y += Add(dc, words, text, color, margin, y, full) + Dip(14);
+        };
+        const auto heading = [&](const wchar_t* phase, int number, int count, const wchar_t* task) {
+            stepNumber = number;
+            stepCount = count;
+            std::wstring label = phase;
+            if (count) label += L"  ·  " + std::to_wstring(number) + L" of " + std::to_wstring(count);
+            y += Add(dc, label, bold, ui::kAccent, margin, y, full - Dip(30)) + Dip(14);
+            progressY = y;
+            if (count) y += Dip(18);
+            y += Add(dc, task, title, ui::kText, margin, y, full) + Dip(10);
+        };
+        const auto instruction = [&](const std::wstring& words) {
+            const int number = static_cast<int>(badges.size()) + 1;
+            badges.push_back({margin + Dip(11), y + Dip(11), number});
+            const int height = Add(dc, words, text, ui::kText, margin + indent, y + Dip(2), full - indent);
+            y += std::max(Dip(22), height + Dip(2)) + Dip(14);
+        };
+        const auto button = [&](HWND handle, const wchar_t* label) {
+            SetWindowTextW(handle, label);
+            Place(handle, margin, y, full, Dip(36));
+            y += Dip(44);
+        };
+        const auto help = [&](Guide::Help place) { y += PlaceHelp(place, margin, y, full) + Dip(8); };
+        const auto network = [&] {
+            line(state.networkNote, ui::kWarn);
+            button(networkButton, L"Open network settings");
+            help(Guide::Help::Network);
+        };
+        const std::wstring receiver = state.receiverName.empty() ? L"this PC" : L"“" + state.receiverName + L"”";
+        const std::wstring computer = pcName.empty() ? L"this PC" : L"“" + pcName + L"”";
+
+        switch (page) {
+        case GuidePage::Network:
+            heading(L"Screen mirroring", 1, 2, L"Connect this PC");
+            if (state.networkBlocking) {
+                network();
+            } else {
+                line(L"Connect this PC to Wi-Fi or plug in an Ethernet cable. We’ll move on when Windows connects.");
+            }
+            break;
+        case GuidePage::Wifi:
+            heading(L"Screen mirroring", 1, 2, L"Connect your iPhone");
+            line(L"Your iPhone and PC need to be on the same network. A wired PC works too.");
+            instruction(L"On your iPhone, open Settings and tap Wi-Fi.");
+            instruction(L"Turn on Wi-Fi and choose the network this PC uses.");
+            instruction(L"Look for a checkmark next to the network name.");
+            button(nextButton, L"I’m on the same network");
+            break;
+        case GuidePage::Mirror:
+            heading(L"Screen mirroring", 2, 2, L"Show your screen");
+            instruction(L"Swipe down from the top-right corner of your iPhone to open Control Center. If it has a Home button, swipe up from the bottom instead.");
+            instruction(L"Tap Screen Mirroring. Look for two overlapping rectangles.");
+            instruction(L"Tap " + receiver + L" in the list.");
+            line(L"Waiting for your iPhone’s picture…", ui::kAccent);
+            if (!state.packaged && !state.firewallReady)
+                line(L"Missing from the list? Allow PhonePort through Windows Firewall on private networks.");
+            button(backButton, L"Back to Wi-Fi");
+            help(Guide::Help::Mirror);
+            break;
+        case GuidePage::Touch:
+            heading(L"Mouse and keyboard", 1, 5, L"Turn on AssistiveTouch");
+            line(L"Your screen is visible. Turn this on to use your mouse on the iPhone.");
+            if (!state.adapterProblem.empty() && !state.ready) {
+                line(state.adapterProblem, ui::kWarn);
+                button(doneButton, L"Just mirror my screen");
+                help(Guide::Help::Adapter);
+            }
+            instruction(L"On your iPhone, open Settings.");
+            instruction(L"Tap Accessibility.");
+            instruction(L"Tap Touch.");
+            instruction(L"Tap AssistiveTouch.");
+            instruction(L"Turn on the AssistiveTouch switch at the top.");
+            line(L"A floating button may appear. You can leave it there.");
+            button(nextButton, L"AssistiveTouch is on");
+            if (state.adapterProblem.empty() || state.ready) button(doneButton, L"Just mirror my screen");
+            help(Guide::Help::Pair);
+            break;
+        case GuidePage::Bluetooth:
+            heading(L"Mouse and keyboard", 2, 5, L"Turn on Bluetooth");
+            instruction(L"On your iPhone, tap the back arrow until you reach the main Settings screen.");
+            instruction(L"Tap Bluetooth.");
+            instruction(L"Turn Bluetooth on and leave this screen open.");
+            if (state.waiting) {
+                instruction(L"Tap " + computer + L" under My Devices to reconnect.");
+                line(L"Waiting for your iPhone to reconnect…", ui::kAccent);
+            } else {
+                instruction(L"On this PC, click Pair Bluetooth below. You’ll have two minutes to pair.");
+                if (state.bluetoothStatus != L"Bluetooth control disconnected")
+                    line(state.bluetoothStatus, ui::kWarn);
+                button(pairButton, L"Pair Bluetooth");
+            }
+            button(backButton, L"Back to AssistiveTouch");
+            help(Guide::Help::Pair);
+            break;
+        case GuidePage::Pair:
+            heading(L"Mouse and keyboard", 3, 5, L"Pair with this PC");
+            instruction(L"On your iPhone, open Settings › Bluetooth. Make sure Bluetooth is on.");
+            instruction(L"Under Other Devices, tap " + computer + L". The Bluetooth name can differ from the mirroring name.");
+            instruction(L"Compare the codes on your iPhone and PC. If they differ, cancel the request.");
+            instruction(L"If the codes match, tap Pair on your iPhone and click Yes in Windows.");
+            line(L"Waiting for the Bluetooth connection…", ui::kAccent);
+            help(Guide::Help::Pair);
+            break;
+        case GuidePage::Choose:
+            heading(L"Mouse and keyboard", 4, 5, L"Choose your iPhone");
+            if (state.chosen) {
+                line(L"Waiting for the selected iPhone. Keep it unlocked and make sure it’s the phone you’re mirroring.");
+                line(state.bluetoothStatus);
+            } else {
+                line(L"On this PC, click the name of the iPhone you’re mirroring. Its dot will turn green when it’s connected.");
+                for (size_t i = 0; i < state.phones.size() && i < Guide::kMaxPhones; ++i)
+                    button(phoneButtons[i], state.phones[i].c_str());
+                if (state.phones.size() > Guide::kMaxPhones)
+                    line(L"Use the phone menu above to see every paired phone.");
+                line(L"Missing your iPhone? Open the phone menu above and choose Pair Bluetooth.");
+            }
+            button(backButton, L"Check AssistiveTouch");
+            help(Guide::Help::ChoosePhone);
+            break;
+        case GuidePage::Test:
+            heading(L"Mouse and keyboard", 5, 5, L"Try a click");
+            instruction(L"On your iPhone, go back to the main Settings screen. Scroll until you see General.");
+            instruction(L"On this PC, click General inside the iPhone picture.");
+            line(L"Did General open on your iPhone?", ui::kText);
+            button(nextButton, L"Yes, the click worked");
+            button(backButton, L"No, check AssistiveTouch");
+            help(Guide::Help::Pair);
+            break;
+        case GuidePage::Finish: {
+            heading(L"Setup complete", 0, 0, L"You’re ready");
+            line(L"Click a text field in the picture to type. Click another window to use the keyboard in Windows again.");
+            line(L"Click Home in the toolbar to return to your iPhone’s Home Screen.");
+            const std::wstring rightClickHome =
+                L"Want right-click to go Home too? On the iPhone, open AssistiveTouch › Pointer Devices › Devices › this PC › "
+                L"Customize Additional Buttons. Right-click the picture and assign Button 2 to Home.";
+            line(rightClickHome);
+            button(doneButton, L"Finish");
+            break;
         }
+        }
+
+        if (page != GuidePage::Network && !state.mirroring && !state.networkNote.empty()) network();
+        if (page != GuidePage::Touch && !state.adapterProblem.empty() && !state.ready) {
+            line(state.adapterProblem, ui::kWarn);
+            help(Guide::Help::Adapter);
+        }
+        if (!state.terms.empty()) {
+            y += Dip(10);
+            line(state.terms);
+        }
+        Place(closeButton, width - Dip(42), Dip(10), Dip(32), Dip(32));
+        return y + Dip(12);
+    }
+
+    void Relayout() {
+        if (!window || !text || layingOut) return;
         layingOut = true;
+        const GuidePage next = progress.Current(state);
+        if (page != next) scrollY = 0;
+        page = next;
         for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& slot : buttons) ShowWindow(slot.button, SW_HIDE);
             blocks.clear();
             badges.clear();
             buttons.clear();
-            for (HWND button : {pairButton, doneButton, networkButton, phoneButtons[0], phoneButtons[1], phoneButtons[2]}) {
-                ShowWindow(button, SW_HIDE);
-            }
-            for (HWND button : helpButtons) {
-                if (button) {
-                    ShowWindow(button, SW_HIDE);
-                }
-            }
             RECT client{};
             GetClientRect(window, &client);
-            const int margin = Dip(18);
-            const int badge = Dip(22);
-            const int fullWidth = std::max(Dip(80), static_cast<int>(client.right) - margin * 2);
-            const int titleWidth = std::max(Dip(80), static_cast<int>(client.right) - margin * 2 - Dip(36));
-            const int textLeft = margin + badge + Dip(12);
-            const int textWidth = std::max(Dip(120), static_cast<int>(client.right) - textLeft - margin);
-            const int buttonHeight = Dip(32);
             HDC dc = GetDC(window);
-
-            // When the firewall shows that no network lets the iPhone in, being on one is not done
-            // yet, unless a mirror shows that the phone got through anyway. A note that is only
-            // conditional ("If your iPhone is on ...") shows under the finished step instead.
-            done[0] = !state.addresses.empty() && (!state.networkBlocking || state.mirroring);
-            done[1] = state.mirroring;
-            done[2] = !state.phones.empty() || state.chosen || state.ready;
-            done[3] = state.ready;
-            done[4] = state.controlled;
-            int current = kSteps;
-            for (int i = kSteps - 1; i >= 0; --i) {
-                if (!done[i]) {
-                    current = i;
-                }
-            }
-
-            const std::wstring name = state.receiverName.empty() ? L"this PC" : state.receiverName;
-            const std::wstring pairedName =
-                !state.boundPhone.empty() ? state.boundPhone : (!state.phones.empty() ? state.phones.front() : std::wstring());
-            const std::wstring titles[kSteps] = {
-                L"Put this PC on your network",
-                L"Mirror your iPhone",
-                L"Pair Bluetooth for mouse and keyboard",
-                L"Choose your phone",
-                L"Take control",
-            };
-            // The Store package brings its firewall rules for private networks, and a rule that
-            // already lets PhonePort in needs no word; the ZIP otherwise gets Windows' own prompt
-            // the first time it listens.
-            const std::wstring notListed =
-                state.packaged || state.firewallReady
-                    ? L"\n\nNot in the list? Put the iPhone on the same network as this PC."
-                    : L"\n\nNot in the list? Put the iPhone on the same network as this PC, and allow PhonePort "
-                      L"through Windows Firewall on private networks.";
-            const std::wstring settingsHint =
-                L"\n\nClick Open network settings, open the network's properties and set Network profile type to "
-                L"Private network.";
-            // Not a step: the toolbar's Home needs no setup, and nothing waits for this.
-            const std::wstring rightClickHome =
-                L"Optional, to make right-click go Home: on the iPhone, open AssistiveTouch › Pointer Devices › Devices › this PC › "
-                L"Customize Additional Buttons, right-click the phone picture here, and assign Button 2 to Home.";
-            const std::wstring bodies[kSteps] = {
-                state.networkBlocking
-                    ? state.networkNote + settingsHint
-                    : L"Connect this PC to the same Wi-Fi or wired network as your iPhone. PhonePort notices as soon as "
-                      L"it is connected.",
-                L"On the iPhone, open Control Center, tap Screen Mirroring and choose “" + name + L"”." + notListed,
-                L"1. On the iPhone, turn on Settings › Accessibility › Touch › AssistiveTouch.\n"
-                L"2. Click Pair Bluetooth below.\n"
-                L"3. On the iPhone, open Settings › Bluetooth and tap this PC under Other Devices.",
-                state.chosen ? L"Start Screen Mirroring from that phone to finish this step."
-                             : L"Pick the phone you are mirroring.",
-                L"Click a button in the phone picture, then type. Ctrl works as the iPhone's Command key, and Home in "
-                L"the toolbar goes to the Home Screen. Click any other window to give the keyboard back to Windows.\n\n" +
-                    rightClickHome,
-            };
-            const std::wstring results[kSteps] = {
-                L"On " + state.addresses +
-                    (state.firewallReady ? L"\nWindows Firewall already lets PhonePort in here." : L""),
-                state.mirrorDevice.empty() ? L"Mirroring" : L"Mirroring " + state.mirrorDevice,
-                pairedName.empty() ? L"Paired" : L"Paired with " + pairedName,
-                L"Connected to the phone you are mirroring",
-                L"You have controlled the phone from this PC",
-            };
-
-            int y = Dip(16);
-            y += Add(dc, L"Set up PhonePort", title, ui::kText, margin, y, titleWidth) + Dip(4);
-            y += Add(dc, L"Each step ticks itself off as it happens.", text, ui::kTextFaint, margin, y, fullWidth) + Dip(18);
-            if (!state.terms.empty()) {
-                y -= Dip(12);
-                y += Add(dc, state.terms, text, ui::kTextDim, margin, y, fullWidth) + Dip(18);
-            }
-
-            for (int i = 0; i < kSteps; ++i) {
-                if (i == 2) {
-                    // Mirroring works without the rest; say so before asking for more.
-                    y += Add(dc, L"To control an iPhone from this PC:", text, ui::kTextFaint, margin, y, fullWidth) + Dip(12);
-                    // Known from launch, so it shows before the user gets as far as pairing.
-                    if (!state.adapterProblem.empty()) {
-                        y -= Dip(4);
-                        y += Add(dc, state.adapterProblem, text, ui::kWarn, margin, y, fullWidth);
-                        y += PlaceHelp(Guide::Help::Adapter, margin, y, fullWidth) + Dip(14);
-                    }
-                }
-                const bool isCurrent = i == current;
-                badges.push_back({margin + badge / 2, y + badge / 2, i + 1, done[i], isCurrent});
-                const int top = y + Dip(2);
-                int height = Add(dc, titles[i], bold, done[i] || isCurrent ? ui::kText : ui::kTextFaint, textLeft, top, textWidth);
-                if (done[i]) {
-                    height += Dip(3);
-                    height += Add(dc, results[i], text, ui::kTextDim, textLeft, top + height, textWidth);
-                    if (i == kSteps - 1) {
-                        height += Dip(8);
-                        height += Add(dc, rightClickHome, text, ui::kTextFaint, textLeft, top + height, textWidth);
-                    }
-                    if (i == 0 && !state.networkNote.empty()) {
-                        height += Dip(8);
-                        height += Add(dc, state.networkNote, text, ui::kWarn, textLeft, top + height, textWidth);
-                        height += Dip(10);
-                        Place(networkButton, textLeft, top + height, std::min(textWidth, Dip(220)), buttonHeight);
-                        height += buttonHeight;
-                        height += PlaceHelp(Guide::Help::Network, textLeft, top + height, textWidth);
-                    }
-                } else if (isCurrent) {
-                    height += Dip(6);
-                    height += Add(dc, bodies[i], text, i == 0 && state.networkBlocking ? ui::kWarn : ui::kTextDim, textLeft,
-                                  top + height, textWidth);
-                    if (i == 0 && state.networkBlocking) {
-                        height += Dip(10);
-                        Place(networkButton, textLeft, top + height, std::min(textWidth, Dip(220)), buttonHeight);
-                        height += buttonHeight;
-                        height += PlaceHelp(Guide::Help::Network, textLeft, top + height, textWidth);
-                    } else if (i == 2) {
-                        if (!state.bluetoothStatus.empty()) {
-                            height += Dip(8);
-                            height += Add(dc, state.bluetoothStatus, text, state.pairingOpen ? ui::kAccent : ui::kWarn,
-                                          textLeft, top + height, textWidth);
-                        }
-                        height += Dip(10);
-                        Place(pairButton, textLeft, top + height, std::min(textWidth, Dip(170)), buttonHeight);
-                        height += buttonHeight;
-                        height += PlaceHelp(Guide::Help::Pair, textLeft, top + height, textWidth);
-                    } else if (i == 1) {
-                        height += PlaceHelp(Guide::Help::Mirror, textLeft, top + height, textWidth);
-                    } else if (i == 3 && !state.chosen) {
-                        for (size_t phone = 0; phone < state.phones.size() && phone < Guide::kMaxPhones; ++phone) {
-                            height += Dip(8);
-                            SetWindowTextW(phoneButtons[phone], state.phones[phone].c_str());
-                            Place(phoneButtons[phone], textLeft, top + height, std::min(textWidth, Dip(220)), buttonHeight);
-                            height += buttonHeight;
-                        }
-                        if (state.phones.size() > Guide::kMaxPhones) {
-                            height += Dip(8);
-                            height += Add(dc, L"More paired phones are listed in the phone button's menu above.", text,
-                                          ui::kTextFaint, textLeft, top + height, textWidth);
-                        }
-                    }
-                    if (i == 3) {
-                        height += PlaceHelp(Guide::Help::ChoosePhone, textLeft, top + height, textWidth);
-                    }
-                }
-                y = top + std::max(height, badge) + Dip(16);
-            }
-
-            y += Dip(4);
-            if (current == kSteps) {
-                y += Add(dc, L"All set. Reopen this guide any time from Menu › Help.", text, ui::kTextDim, margin, y,
-                         fullWidth) + Dip(12);
-            }
-            SetWindowTextW(doneButton, current == kSteps ? L"Finish" : L"Close guide");
-            Place(doneButton, margin, y, Dip(120), buttonHeight);
-            Place(closeButton, client.right - Dip(42), Dip(10), Dip(32), Dip(32));
-
-            contentHeight = y + buttonHeight + Dip(18);
+            contentHeight = LayoutPage(dc, client.right);
             ReleaseDC(window, dc);
 
             const int pageHeight = std::max(1, static_cast<int>(client.bottom));
@@ -343,25 +340,26 @@ struct Guide::Impl {
             DrawTextW(dc, block.text.c_str(), -1, &rect, DT_WORDBREAK | DT_NOPREFIX);
             SelectObject(dc, old);
         }
+        if (stepCount) {
+            const int gap = Dip(4);
+            const int segment = (client.right - Dip(40) + gap) / stepCount;
+            const int top = progressY - scrollY;
+            for (int i = 0; i < stepCount; ++i) {
+                const int x = Dip(20) + i * segment;
+                const RECT part{x, top, x + segment - gap, top + Dip(3)};
+                ui::FillRounded(dc, part, Dip(1), i < stepNumber ? ui::kAccent : ui::kControlLine);
+            }
+        }
         const int radius = Dip(11);
         for (const Badge& badge : badges) {
             const int centerY = badge.centerY - scrollY;
-            if (badge.done) {
-                ui::FillCircle(dc, badge.centerX, centerY, radius, ui::kGood);
-                HFONT check = ui::CreateIconFont(window, 9);
-                const RECT rect{badge.centerX - radius, centerY - radius, badge.centerX + radius, centerY + radius};
-                ui::DrawGlyph(dc, check, ui::kGlyphCheck, rect, ui::kChrome);
-                DeleteObject(check);
-            } else {
-                ui::FillCircle(dc, badge.centerX, centerY, radius, badge.current ? ui::kAccent : ui::kControlLine);
-                ui::FillCircle(dc, badge.centerX, centerY, radius - Dip(2), ui::kPanel);
-                HGDIOBJ old = SelectObject(dc, bold);
-                SetTextColor(dc, badge.current ? ui::kAccent : ui::kTextFaint);
-                wchar_t digit[2] = {static_cast<wchar_t>(L'0' + badge.number), 0};
-                RECT rect{badge.centerX - radius, centerY - radius, badge.centerX + radius, centerY + radius};
-                DrawTextW(dc, digit, 1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                SelectObject(dc, old);
-            }
+            ui::FillCircle(dc, badge.centerX, centerY, radius, ui::kControlLine);
+            HGDIOBJ old = SelectObject(dc, bold);
+            SetTextColor(dc, ui::kText);
+            const wchar_t digit[2] = {static_cast<wchar_t>(L'0' + badge.number), 0};
+            RECT rect{badge.centerX - radius, centerY - radius, badge.centerX + radius, centerY + radius};
+            DrawTextW(dc, digit, 1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(dc, old);
         }
 
         BitBlt(target, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
@@ -386,9 +384,9 @@ struct Guide::Impl {
         } else if (std::find(std::begin(helpButtons), std::end(helpButtons), item.hwndItem) != std::end(helpButtons)) {
             look.kind = ui::ButtonKind::Subtle;  // a link to the support page
             look.alignLeft = true;
-        } else if (item.hwndItem == doneButton) {
-            const bool all = std::all_of(std::begin(done), std::end(done), [](bool step) { return step; });
-            look.kind = all ? ui::ButtonKind::Accent : ui::ButtonKind::Plain;
+        } else if (item.hwndItem == nextButton || item.hwndItem == doneButton || item.hwndItem == backButton) {
+            look.kind = item.hwndItem == nextButton || page == GuidePage::Finish
+                            ? ui::ButtonKind::Accent : ui::ButtonKind::Plain;
         } else {
             look.kind = ui::ButtonKind::Plain;
             look.glyph = ui::kGlyphPhone;
@@ -449,7 +447,12 @@ struct Guide::Impl {
             }
             const int id = LOWORD(wParam);
             int command = 0;
-            if (id == kPairButton) {
+            if (id == kNextButton || id == kBackButton) {
+                if (id == kNextButton) self->progress.Confirm(self->page);
+                else self->progress.Review(self->page);
+                self->Relayout();
+                return 0;
+            } else if (id == kPairButton) {
                 command = self->commands.pair;
             } else if (id == kNetworkButton) {
                 command = self->commands.network;
@@ -484,6 +487,10 @@ Guide::~Guide() {
 bool Guide::Create(HWND parent, HINSTANCE instance, const Commands& commands) {
     Impl& s = *impl_;
     s.commands = commands;
+    // The user may have renamed the AirPlay receiver independently of Windows.
+    wchar_t computer[MAX_COMPUTERNAME_LENGTH + 1]{};
+    DWORD length = ARRAYSIZE(computer);
+    if (GetComputerNameW(computer, &length)) s.pcName = computer;
     WNDCLASSEXW panel{sizeof(WNDCLASSEXW)};
     panel.lpfnWndProc = Impl::Proc;
     panel.hInstance = instance;
@@ -503,6 +510,8 @@ bool Guide::Create(HWND parent, HINSTANCE instance, const Commands& commands) {
     s.closeButton = button(L"Close setup guide", kCloseButton);
     s.pairButton = button(L"Pair Bluetooth", kPairButton);
     s.doneButton = button(L"Close guide", kDoneButton);
+    s.nextButton = button(L"Next", kNextButton);
+    s.backButton = button(L"Back", kBackButton);
     s.networkButton = button(L"Open network settings", kNetworkButton);
     for (int i = 0; i < kMaxPhones; ++i) {
         s.phoneButtons[i] = button(L"", kPhoneButton + i);
@@ -528,16 +537,20 @@ void Guide::SetFonts(HFONT text, HFONT bold, HFONT title, HFONT icons) {
     impl_->Relayout();
 }
 
-void Guide::Update(const GuideState& state) {
-    if (impl_->state == state && !impl_->blocks.empty()) {
+void Guide::Update(const GuideState& state, bool restart) {
+    if (restart) {
+        impl_->progress = {};
+        impl_->scrollY = 0;
+    } else if (impl_->state == state && !impl_->blocks.empty()) {
         return;
     }
+    impl_->progress.Changed(impl_->state, state);
     impl_->state = state;
     impl_->Relayout();
 }
 
 bool Guide::Complete() const {
-    return std::all_of(std::begin(impl_->done), std::end(impl_->done), [](bool done) { return done; });
+    return impl_->page == GuidePage::Finish;
 }
 
 int Guide::Width(HWND reference) {

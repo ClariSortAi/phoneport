@@ -1,5 +1,6 @@
 #include "control_queue.h"
 #include "backend_status.h"
+#include "guide_steps.h"
 #include "absolute_buttons.h"
 #include "subscriber_selection.h"
 #include "peer_state.h"
@@ -13,6 +14,49 @@
 int main(){
     unsigned checks=0;
     const auto check=[&](bool ok){++checks;if(!ok)throw std::runtime_error("control policy check failed");};
+    {
+        GuideProgress steps;
+        GuideState phone;
+        check(steps.Current(phone)==GuidePage::Network);
+        phone.addresses=L"connected";
+        phone.networkBlocking=true;
+        check(steps.Current(phone)==GuidePage::Network);
+        phone.networkBlocking=false;
+        check(steps.Current(phone)==GuidePage::Wifi);
+        steps.Confirm(GuidePage::Wifi);
+        check(steps.Current(phone)==GuidePage::Mirror);
+        steps.Review(GuidePage::Mirror);
+        check(steps.Current(phone)==GuidePage::Wifi);
+        phone.mirroring=true;  // the picture can arrive before the person presses Next
+        steps.Changed({},phone);
+        check(steps.Current(phone)==GuidePage::Touch);
+        steps.Confirm(GuidePage::Touch);
+        check(steps.Current(phone)==GuidePage::Bluetooth);
+        phone.pairingOpen=true;
+        check(steps.Current(phone)==GuidePage::Pair);
+        phone.pairingOpen=false;  // two-minute window expired
+        check(steps.Current(phone)==GuidePage::Bluetooth);
+        phone.phones={L"Phone"};
+        check(steps.Current(phone)==GuidePage::Choose);
+        phone.waiting=true;  // another phone in the list is not the remembered one
+        check(steps.Current(phone)==GuidePage::Bluetooth);
+        phone.waiting=false;
+        phone.chosen=phone.ready=true;
+        check(steps.Current(phone)==GuidePage::Test);
+        steps.Review(GuidePage::Test);
+        check(steps.Current(phone)==GuidePage::Touch);  // pairing cannot confirm AssistiveTouch
+        steps.Confirm(GuidePage::Touch);
+        check(steps.Current(phone)==GuidePage::Test);
+        steps.Confirm(GuidePage::Test);
+        check(steps.Current(phone)==GuidePage::Finish);
+        GuideState other=phone;
+        other.mirrorDevice=L"Another phone";
+        steps.Changed(phone,other);
+        check(steps.Current(other)==GuidePage::Touch);
+        other.mirroring=false;
+        steps.Changed(phone,other);
+        check(steps.Current(other)==GuidePage::Mirror);
+    }
     ControlQueue queue;
     check(!queue.Push({ControlKind::Click,1,2},0));
     queue.Focus(true);

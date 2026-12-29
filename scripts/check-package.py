@@ -75,6 +75,7 @@ with zipfile.ZipFile(source) as archive:
         "app/src/notification_server.cpp", "app/src/notification_server.h", "app/src/notification_wire.h",
         "app/tests/notification_server_check.cpp",
         "app/src/mdnsd_win.c", "app/src/ui.cpp", "app/src/ui.h", "app/src/guide.cpp", "app/src/guide.h",
+        "app/src/guide_steps.h",
         "app/src/capture.cpp", "app/src/capture.h", "app/src/recorder.cpp", "app/src/recorder.h",
         "app/src/app-icon.svg", "app/src/app-icon-small.svg", "app/scripts/make-icon.py",
         "app/tests/recorder_check.cpp", "app/tests/license_check.cpp",
