@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.3 (2026-12-29)
+
+- Setup now walks you through adding your PC in **AssistiveTouch > Devices > Bluetooth Devices**. If your PC is already listed, you can continue without pairing again.
+- Start in Bluetooth settings, then stay in AssistiveTouch to enable it and check your devices. If your iPhone says Connected before PhonePort sees it, you can continue with these steps. PhonePort still waits for the matching iPhone before it offers the click test.
+
 ## 1.3.2 (2026-12-29)
 
 - Fixed a crash when an iPhone started mirroring on Windows systems that use packet timestamps. PhonePort now initializes the AirPlay clock before accepting a connection.

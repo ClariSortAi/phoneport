@@ -4,7 +4,7 @@ Set up PhonePort (formerly AirWindows), pair the user's iPhone, then prove that 
 
 AirPlay supplies the picture; the PC's Bluetooth adapter sends mouse and keyboard input. No iPhone app, ESP32 or phone-to-PC cable is required.
 
-PhonePort 1.3.2 comes from the Microsoft Store. Every feature works for 3 days from download. After that it needs the monthly plan, bought inside PhonePort. A PC that already runs an older ZIP build (0.3.1-rc.5 or earlier) is covered in [Older builds](#older-builds).
+PhonePort 1.3.3 comes from the Microsoft Store. Every feature works for 3 days from download. After that it needs the monthly plan, bought inside PhonePort. A PC that already runs an older ZIP build (0.3.1-rc.5 or earlier) is covered in [Older builds](#older-builds).
 
 ## 1. Check the essentials
 
@@ -93,12 +93,14 @@ Have them open Settings and verify that the change appears in the mirror. If the
 
 For mirroring alone, click **Just mirror my screen** and stop here. For control, keep the guide open.
 
-1. Ask the user to open **Settings > Accessibility > Touch > AssistiveTouch** and turn on the switch at the top. Give the taps one at a time if needed. Click **AssistiveTouch is on** once they confirm. Ask them to leave **Settings > Bluetooth** open with Bluetooth on.
+1. Ask the user to open **Settings > Bluetooth** on the iPhone, turn it on and leave this screen open. If a saved iPhone has already connected, go to step 5.
 2. Click **Pair Bluetooth** in the guide or choose it from the phone button. Discovery stays open for 120 seconds. If the status bar says the Bluetooth adapter cannot act as a keyboard and mouse, resolve the adapter or driver limitation first. If it says no Bluetooth adapter was found or Bluetooth could not start, turn Bluetooth on in Windows and click **Pair Bluetooth** again.
 3. Ask the user to tap the PC under **Other Devices** while discovery is still open. The PC's Bluetooth name can differ from the AirPlay receiver name. iOS can keep listing the PC after discovery closes; if pairing finishes then, iOS saves the pairing without PhonePort's input service.
 4. Compare the codes in Windows and on the iPhone. If they differ, cancel. If they match, ask the user to tap **Pair** and click **Yes** in Windows.
-5. Choose the mirrored iPhone in the guide or phone menu. A remembered phone can reconnect automatically.
-6. When the guide says **Try a click**, have the user return to the main Settings screen. Observe the phone, click **General** in the picture and verify that General opened before confirming the click. If it did not open, choose **No, check AssistiveTouch**.
+5. If the PC is missing or the iPhone says Connected while PhonePort waits, click **Continue to AssistiveTouch**. Ask for one tap at a time on the iPhone. Guide the user through **Settings > Accessibility > Touch > AssistiveTouch** and the switch at the top. Click **AssistiveTouch is on** after they confirm.
+6. Have the user scroll down to **Pointer Devices** and tap **Devices**. If the PC is missing, have them tap **Bluetooth Devices** and then the PC’s Bluetooth name. Reopen discovery with **Pair Bluetooth** if needed and compare any codes as in step 4. Once the PC appears under Devices, click **My PC is listed in Devices**.
+7. Choose the mirrored iPhone in the guide or phone menu if asked. A remembered phone can reconnect automatically. If PhonePort still cannot see it, retry from the main **Settings > Bluetooth** screen.
+8. When the guide says **Try a click**, have the user return to the main Settings screen. Observe the phone, click **General** in the picture and verify that General opened before confirming the click. If it did not open, choose **No, check AssistiveTouch**.
 
 The app should say to click the mirrored phone to control it. If discovery expires, click Pair Bluetooth again. If the phone's name never appears in the phone button's menu, inspect the status and recent log entries. The log is in the receiver's data folder, which `iosctl --doctor` reports:
 

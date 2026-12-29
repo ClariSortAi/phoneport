@@ -182,55 +182,85 @@ struct Guide::Impl {
             button(backButton, L"Back to Wi-Fi");
             help(Guide::Help::Mirror);
             break;
-        case GuidePage::Touch:
-            heading(L"Mouse and keyboard", 1, 5, L"Turn on AssistiveTouch");
-            line(L"Your screen is visible. Turn this on to use your mouse on the iPhone.");
-            if (!state.adapterProblem.empty() && !state.ready) {
+        case GuidePage::Bluetooth:
+            heading(L"Mouse and keyboard", 1, 6, L"Turn on Bluetooth");
+            line(L"Your screen is visible. To click and type from this PC, start on your iPhone.");
+            if (!state.adapterProblem.empty()) {
                 line(state.adapterProblem, ui::kWarn);
                 button(doneButton, L"Just mirror my screen");
                 help(Guide::Help::Adapter);
             }
-            instruction(L"On your iPhone, open Settings.");
-            instruction(L"Tap Accessibility.");
-            instruction(L"Tap Touch.");
-            instruction(L"Tap AssistiveTouch.");
-            instruction(L"Turn on the AssistiveTouch switch at the top.");
-            line(L"A floating button may appear. You can leave it there.");
-            button(nextButton, L"AssistiveTouch is on");
-            if (state.adapterProblem.empty() || state.ready) button(doneButton, L"Just mirror my screen");
-            help(Guide::Help::Pair);
-            break;
-        case GuidePage::Bluetooth:
-            heading(L"Mouse and keyboard", 2, 5, L"Turn on Bluetooth");
-            instruction(L"On your iPhone, tap the back arrow until you reach the main Settings screen.");
+            instruction(L"Open Settings on your iPhone.");
             instruction(L"Tap Bluetooth.");
             instruction(L"Turn Bluetooth on and leave this screen open.");
             if (state.waiting) {
                 instruction(L"Tap " + computer + L" under My Devices to reconnect.");
                 line(L"Waiting for your iPhone to reconnect…", ui::kAccent);
+                line(L"Already connected or can’t see your PC? Check AssistiveTouch next.");
+                button(nextButton, L"Continue to AssistiveTouch");
             } else {
                 instruction(L"On this PC, click Pair Bluetooth below. You’ll have two minutes to pair.");
                 if (state.bluetoothStatus != L"Bluetooth control disconnected")
                     line(state.bluetoothStatus, ui::kWarn);
                 button(pairButton, L"Pair Bluetooth");
             }
-            button(backButton, L"Back to AssistiveTouch");
+            if (state.adapterProblem.empty()) button(doneButton, L"Just mirror my screen");
             help(Guide::Help::Pair);
             break;
         case GuidePage::Pair:
-            heading(L"Mouse and keyboard", 3, 5, L"Pair with this PC");
-            instruction(L"On your iPhone, open Settings › Bluetooth. Make sure Bluetooth is on.");
-            instruction(L"Under Other Devices, tap " + computer + L". The Bluetooth name can differ from the mirroring name.");
-            instruction(L"Compare the codes on your iPhone and PC. If they differ, cancel the request.");
-            instruction(L"If the codes match, tap Pair on your iPhone and click Yes in Windows.");
-            line(L"Waiting for the Bluetooth connection…", ui::kAccent);
+            heading(L"Mouse and keyboard", 2, 6, L"Pair with this PC");
+            instruction(L"On your iPhone, open Settings › Bluetooth.");
+            instruction(L"Tap " + computer + L" under Other Devices. If it’s under My Devices, tap it to reconnect.");
+            instruction(L"If a code appears, compare it on both screens. Cancel if the codes differ.");
+            instruction(L"If they match, tap Pair on your iPhone and click Yes in Windows.");
+            line(L"Waiting for your iPhone…", ui::kAccent);
+            if (state.mirroring) {
+                line(L"If your PC is missing or already says Connected, continue below.");
+                button(nextButton, L"Continue to AssistiveTouch");
+            }
+            help(Guide::Help::Pair);
+            break;
+        case GuidePage::Touch:
+            heading(L"Mouse and keyboard", 3, 6, L"Turn on AssistiveTouch");
+            line(state.ready ? L"Bluetooth is connected. Let’s check the two mouse settings on your iPhone."
+                             : L"This lets your PC mouse tap the screen. Turn it on from your iPhone.");
+            instruction(L"On your iPhone, go to the main Settings screen.");
+            instruction(L"Tap Accessibility.");
+            instruction(L"Tap Touch.");
+            instruction(L"Tap AssistiveTouch.");
+            instruction(L"Turn on the top switch. Stay on this screen.");
+            line(L"A floating button may appear. That’s normal.");
+            button(nextButton, L"AssistiveTouch is on");
+            button(doneButton, L"Just mirror my screen");
+            help(Guide::Help::Pair);
+            break;
+        case GuidePage::Devices:
+            heading(L"Mouse and keyboard", 4, 6, L"Add your PC to AssistiveTouch");
+            instruction(L"On the AssistiveTouch screen, scroll down to Pointer Devices.");
+            instruction(L"Tap Devices.");
+            instruction(L"Look for " + computer + L". Already there? Click “My PC is listed in Devices” below.");
+            instruction(L"If it’s missing, tap Bluetooth Devices.");
+            instruction(L"Tap " + computer + L". If asked to pair, confirm only if both codes match.");
+            line(L"Use the Bluetooth name. It can differ from the name you chose for Screen Mirroring.");
+            button(nextButton, L"My PC is listed in Devices");
+            button(backButton, L"Back to AssistiveTouch");
+            if (!state.ready && state.phones.empty()) {
+                line(L"Can’t find your PC? Click Pair Bluetooth to make it visible for two minutes, then look again.");
+                button(pairButton, L"Pair Bluetooth");
+            }
             help(Guide::Help::Pair);
             break;
         case GuidePage::Choose:
-            heading(L"Mouse and keyboard", 4, 5, L"Choose your iPhone");
+            heading(L"Mouse and keyboard", 5, 6, L"Choose your iPhone");
             if (state.chosen) {
                 line(L"Waiting for the selected iPhone. Keep it unlocked and make sure it’s the phone you’re mirroring.");
                 line(state.bluetoothStatus);
+            } else if (state.waiting || state.phones.empty()) {
+                line(L"Your iPhone hasn’t connected to PhonePort yet.", ui::kWarn);
+                instruction(L"Click Pair Bluetooth below.");
+                instruction(L"On the iPhone, open Settings › Bluetooth and tap " + computer + L".");
+                instruction(L"If prompted, approve pairing on both screens only if the codes match.");
+                button(pairButton, L"Pair Bluetooth");
             } else {
                 line(L"On this PC, click the name of the iPhone you’re mirroring. Its dot will turn green when it’s connected.");
                 for (size_t i = 0; i < state.phones.size() && i < Guide::kMaxPhones; ++i)
@@ -239,11 +269,11 @@ struct Guide::Impl {
                     line(L"Use the phone menu above to see every paired phone.");
                 line(L"Missing your iPhone? Open the phone menu above and choose Pair Bluetooth.");
             }
-            button(backButton, L"Check AssistiveTouch");
+            button(backButton, L"Check AssistiveTouch devices");
             help(Guide::Help::ChoosePhone);
             break;
         case GuidePage::Test:
-            heading(L"Mouse and keyboard", 5, 5, L"Try a click");
+            heading(L"Mouse and keyboard", 6, 6, L"Try a click");
             instruction(L"On your iPhone, go back to the main Settings screen. Scroll until you see General.");
             instruction(L"On this PC, click General inside the iPhone picture.");
             line(L"Did General open on your iPhone?", ui::kText);
@@ -265,7 +295,7 @@ struct Guide::Impl {
         }
 
         if (page != GuidePage::Network && !state.mirroring && !state.networkNote.empty()) network();
-        if (page != GuidePage::Touch && !state.adapterProblem.empty() && !state.ready) {
+        if (page != GuidePage::Bluetooth && !state.adapterProblem.empty() && !state.ready) {
             line(state.adapterProblem, ui::kWarn);
             help(Guide::Help::Adapter);
         }
