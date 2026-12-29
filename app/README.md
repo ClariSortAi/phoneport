@@ -79,16 +79,20 @@ H.265 is offered only when the GPU can decode it; otherwise the sender uses H.26
 
 From the repository root, install `requirements-dev.txt`, run `scripts/check.ps1`, then `python -m pytest app/tests/test_frames.py` and `python scripts/check-repository.py`.
 
-From `app`, build and exercise the frame pipe:
+From `app`, run the frame and network checks locally.
 
 ```powershell
 .\scripts\build.ps1 -Target FrameServerCheck
 .\build\Release\bin\FrameServerCheck.exe
 .\scripts\build.ps1 -Target MdnsRefreshCheck
 .\build\Release\bin\MdnsRefreshCheck.exe
+.\scripts\build.ps1 -Target AirPlayTimingCheck
+.\build\Release\bin\AirPlayTimingCheck.exe
 ```
 
 `MdnsRefreshCheck` scripts an adapter that appears, changes address and disappears on the loopback interface, and asks the responder for the AirPlay service after each step. It does not touch a real adapter.
+
+`AirPlayTimingCheck` checks the Windows clock frequency in a new AirPlay session and receives two UDP packets on each of the IPv4 and IPv6 loopback addresses. It needs no phone.
 
 Protocol checks require a running receiver. Read its port and name from the log:
 

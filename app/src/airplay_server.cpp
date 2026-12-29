@@ -295,6 +295,14 @@ struct AirPlayServer::Callbacks {
     static void GetCustomProfile(void*, const char** profile) { *profile = nullptr; }
 };
 
+AirPlayServer::AirPlayServer() {
+    // Each UxPlay timing and audio session copies the process-wide QPC frequency.
+    // Initialize it before any listener can accept a sender, or the first
+    // WSARecvMsg timestamp divides by zero.
+    static std::once_flag clockInit;
+    std::call_once(clockInit, ntp_global_init);
+}
+
 AirPlayServer::~AirPlayServer() {
     Stop();
 }

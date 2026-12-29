@@ -37,11 +37,11 @@ typedef SSIZE_T ssize_t;
 
 /*
  * UxPlay's kernel_timestamp_session_recv (raop_ntp.c) reads every UDP packet of a
- * session: timing replies, audio control and audio data. Built without
- * SIO_TIMESTAMPING, as here, it calls
+ * session: timing replies, audio control and audio data. On SDKs without
+ * SIO_TIMESTAMPING, or when falling back from WSARecvMsg, it calls
  *     recvfrom(sock, buf, len, 0, src_addr, (socklen_t *) &addrlen)
- * where addrlen is its own "int *" parameter and every caller passes NULL for both.
- * &addrlen then points at a null pointer, Winsock reads an address length of 0 and
+ * where addrlen is its own "int *" parameter. When both arguments are NULL,
+ * &addrlen points at a null pointer, Winsock reads an address length of 0 and
  * fails with WSAEFAULT (10014). No packet was ever read, so the clock never
  * synchronized and a mirroring iPhone had no sound. When no address is wanted,
  * pass no length either.
