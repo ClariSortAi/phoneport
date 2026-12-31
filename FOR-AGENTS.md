@@ -4,7 +4,7 @@ Set up PhonePort (formerly AirWindows), pair the user's iPhone, then prove that 
 
 AirPlay supplies the picture; the PC's Bluetooth adapter sends mouse and keyboard input. No iPhone app, ESP32 or phone-to-PC cable is required.
 
-PhonePort 1.3.1 comes from the Microsoft Store. Every feature works for 3 days from download; after that it needs the monthly plan, bought inside PhonePort. A PC that already runs an older ZIP build (0.3.1-rc.5 or earlier) is covered in [Older builds](#older-builds).
+PhonePort 1.3.3 comes from the Microsoft Store. Every feature works for 3 days from download. After that it needs the monthly plan, bought inside PhonePort. A PC that already runs an older ZIP build (0.3.1-rc.5 or earlier) is covered in [Older builds](#older-builds).
 
 ## 1. Check the essentials
 
@@ -69,7 +69,7 @@ iosctl --list
 
 `iosctl --list` prints one JSON line per receiver. Record the `pid` of the intended one as `$receiverPid`; take it again after any restart.
 
-Keep the window visible. It has one button row: the phone button (pair, choose a phone, disconnect), Home, Screenshot, Record, Full screen and Menu, with a status bar at the bottom. A first launch also opens a setup guide beside the picture that ticks off the steps below as they happen. During the three-day trial the status bar shows the days left and a **View plan (View plans in 1.2.0)** button. Menu > Help > Buy PhonePort… also shows the available plans. When access ends, PhonePort shows a **See purchase options** button and a **Questions? Open PhonePort support** link. Mirroring and Bluetooth control stay off until they buy. While PhonePort runs as administrator, the panel has no Buy button and the menu no Buy item, because the Microsoft Store does not sell to an app running as administrator; the panel tells the user to start PhonePort without administrator rights.
+Keep the window visible. It has one button row: the phone button (pair, choose a phone, disconnect), Home, Screenshot, Record, Full screen and Menu, with a status bar at the bottom. The setup guide opens on first launch. It shows one task at a time. Reopen it from **Menu > Help > Setup guide**. Work through the PC buttons yourself and ask for one iPhone action at a time. During the three-day trial the status bar shows the days left and a **View plan (View plans in 1.2.0)** button. Menu > Help > Buy PhonePort… also shows the available plans. When access ends, PhonePort shows a **See purchase options** button and a **Questions? Open PhonePort support** link. Mirroring and Bluetooth control stay off until they buy. While PhonePort runs as administrator, the panel has no Buy button and the menu no Buy item, because the Microsoft Store does not sell to an app running as administrator; the panel tells the user to start PhonePort without administrator rights.
 
 From 1.0.5, `iosctl --doctor`, the `status` command and the MCP tool `phoneport_status` report the licence state as `license`: `full` (bought), `trial`, `trial_ended`, `no_store_licence` (not a Store copy) or `unknown` (an older receiver, or no Store answer yet). For a trial with known days they add `trial_days_left` and `license_note`, one line with the days left and where the Buy item is. Tell the user these facts as the tool returns them. Do not add prices, offers or other sales wording. When `license` is `trial_ended`, stop sending input and tell the user what the result's `next` says: the trial has ended, mirroring and control are off until PhonePort is bought, and where to buy. See [the licence fields](app/tools/iosctl/README.md#licence-state).
 
@@ -81,6 +81,8 @@ If an existing receiver lacks `--frames`, run `phoneport --frames` again: the se
 
 ## 4. Connect the picture
 
+On a first connection, ask the user to check **Settings > Wi-Fi** on the iPhone. Once they confirm that the phone and PC share a network, click **I’m on the same network** if the guide shows it. The picture can arrive before this click.
+
 Ask the user: **“On the unlocked iPhone, open Control Center > Screen Mirroring and select the name shown in PhonePort. Is your phone's screen visible?”**
 
 Have them open Settings and verify that the change appears in the mirror. If the receiver is absent, check network reachability, the network type (Private), and VPN/guest isolation. Restart after a network-interface change if necessary.
@@ -89,11 +91,16 @@ Have them open Settings and verify that the change appears in the mirror. If the
 
 ## 5. Connect Bluetooth input
 
-1. Ask the user to turn on **Settings > Accessibility > Touch > AssistiveTouch**.
-2. Click the phone button in PhonePort while it reads **Pair Bluetooth** (otherwise phone button > **Pair Bluetooth**). Discovery stays open for 120 seconds. If the status bar says the Bluetooth adapter cannot act as a keyboard and mouse, resolve the adapter or driver limitation first. If it says no Bluetooth adapter was found or Bluetooth could not start, turn Bluetooth on in Windows and click **Pair Bluetooth** again.
-3. Ask the user to open the iPhone's **main Settings > Bluetooth** page and select the PC under Other Devices while discovery is still open. The PC's Bluetooth name can differ from the AirPlay receiver name. iOS can keep listing the PC after discovery closes; if pairing finishes then, iOS saves the pairing without PhonePort's input service.
-4. Have the user complete both pairing prompts. The iPhone shows a Bluetooth Pairing Request with a code: tap **Pair**. Windows shows a **Pair device** window with a PIN: check that it matches the code on the iPhone and click **Yes**.
-5. Select the intended phone in PhonePort by choosing its name from the phone button, with that same phone still mirroring.
+For mirroring alone, click **Just mirror my screen** and stop here. For control, keep the guide open.
+
+1. Ask the user to open **Settings > Bluetooth** on the iPhone, turn it on and leave this screen open. If a saved iPhone has already connected, go to step 5.
+2. Click **Pair Bluetooth** in the guide or choose it from the phone button. Discovery stays open for 120 seconds. If the status bar says the Bluetooth adapter cannot act as a keyboard and mouse, resolve the adapter or driver limitation first. If it says no Bluetooth adapter was found or Bluetooth could not start, turn Bluetooth on in Windows and click **Pair Bluetooth** again.
+3. Ask the user to tap the PC under **Other Devices** while discovery is still open. The PC's Bluetooth name can differ from the AirPlay receiver name. iOS can keep listing the PC after discovery closes; if pairing finishes then, iOS saves the pairing without PhonePort's input service.
+4. Compare the codes in Windows and on the iPhone. If they differ, cancel. If they match, ask the user to tap **Pair** and click **Yes** in Windows.
+5. If the PC is missing or the iPhone says Connected while PhonePort waits, click **Continue to AssistiveTouch**. Ask for one tap at a time on the iPhone. Guide the user through **Settings > Accessibility > Touch > AssistiveTouch** and the switch at the top. Click **AssistiveTouch is on** after they confirm.
+6. Have the user scroll down to **Pointer Devices** and tap **Devices**. If the PC is missing, have them tap **Bluetooth Devices** and then the PC’s Bluetooth name. Reopen discovery with **Pair Bluetooth** if needed and compare any codes as in step 4. Once the PC appears under Devices, click **My PC is listed in Devices**.
+7. Choose the mirrored iPhone in the guide or phone menu if asked. A remembered phone can reconnect automatically. If PhonePort still cannot see it, retry from the main **Settings > Bluetooth** screen.
+8. When the guide says **Try a click**, have the user return to the main Settings screen. Observe the phone, click **General** in the picture and verify that General opened before confirming the click. If it did not open, choose **No, check AssistiveTouch**.
 
 The app should say to click the mirrored phone to control it. If discovery expires, click Pair Bluetooth again. If the phone's name never appears in the phone button's menu, inspect the status and recent log entries. The log is in the receiver's data folder, which `iosctl --doctor` reports:
 

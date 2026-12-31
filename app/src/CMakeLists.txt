@@ -69,6 +69,14 @@ target_compile_options(MdnsRefreshCheck PRIVATE /FImsvc_prelude.h /W3 /we4013 /w
 target_link_libraries(MdnsRefreshCheck PRIVATE ws2_32 iphlpapi)
 set_target_properties(MdnsRefreshCheck PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# Exercise the receiver's clock setup and UxPlay's UDP receive path on loopback.
+add_executable(AirPlayTimingCheck EXCLUDE_FROM_ALL ../tests/airplay_timing_check.cpp airplay_server.cpp log.cpp)
+target_include_directories(AirPlayTimingCheck PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(AirPlayTimingCheck PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+target_compile_options(AirPlayTimingCheck PRIVATE /W4 /permissive- /utf-8 /wd5105)
+target_link_libraries(AirPlayTimingCheck PRIVATE uxplay_core)
+set_target_properties(AirPlayTimingCheck PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 # Records generated pictures and a tone, then reads the files back. It needs the
 # Windows H.264 encoder and runs in real time, so CI does not run it.
 add_executable(RecorderCheck EXCLUDE_FROM_ALL ../tests/recorder_check.cpp recorder.cpp)

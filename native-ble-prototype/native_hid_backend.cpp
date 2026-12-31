@@ -1,5 +1,6 @@
 #include "native_hid_backend.h"
 #include "discovery_window.h"
+#include "advertisement_log.h"
 #include "battery_level.h"
 #include "absolute_buttons.h"
 #include "subscriber_selection.h"
@@ -331,6 +332,19 @@ struct NativeHidBackend::Impl : std::enable_shared_from_this<Impl> {
             }
         }
         pendingHandlers.clear();
+        RegisterAdvertisementLog("hid",provider);
+        RegisterAdvertisementLog("battery",batteryProvider);
+    }
+
+    // Log only. StartAdvertising returns normally when Windows refuses; the reason comes only in this event.
+    void RegisterAdvertisementLog(const char* service, GattServiceProvider const& item) {
+        auto self = shared_from_this();
+        auto token = item.AdvertisementStatusChanged([self,service](auto const&, GattServiceProviderAdvertisementStatusChangedEventArgs const& args) {
+            try { self->Trace(AdvertisementLogLine(service,static_cast<int32_t>(args.Status()),static_cast<int32_t>(args.Error()))); }
+            catch (hresult_error const& error) { self->Diagnostic(std::string("advertising_")+service,static_cast<uint32_t>(error.code())); }
+            catch (...) { self->Diagnostic(std::string("advertising_")+service,0x80004005); }
+        });
+        unregister.push_back([item,token] { item.AdvertisementStatusChanged(token); });
     }
 
     void CheckSendGuardsLocked() {
@@ -463,13 +477,19 @@ struct NativeHidBackend::Impl : std::enable_shared_from_this<Impl> {
         };
         stopOne("hid",provider,hidPublicationPending);
         stopOne("battery",batteryProvider,batteryPublicationPending);
+        std::string closedLine;
         {
             std::lock_guard<std::mutex> lock(stateMutex);
             if (!hidPublicationPending && !batteryPublicationPending) {
                 stopCallReturned = true;
                 discovery.ConfirmStopped();
+                // The status line leaves these counters out. They tell a phone that never reached
+                // the services from one that read them and did not subscribe.
+                closedLine = "publication closed; since Bluetooth control started: reads=" + std::to_string(readCallbacks) +
+                    " writes=" + std::to_string(writeCallbacks) + " subscription_changes=" + std::to_string(subscriptionCallbacks);
             }
         }
+        if (!closedLine.empty()) Trace(closedLine);
     }
 };
 

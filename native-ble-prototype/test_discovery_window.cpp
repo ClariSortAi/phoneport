@@ -1,5 +1,6 @@
 #include "discovery_window.h"
 #include "battery_level.h"
+#include "advertisement_log.h"
 #include <cassert>
 #include <iostream>
 int main() {
@@ -48,5 +49,11 @@ int main() {
     assert(!BatteryLevel(true,255,100)); // unknown flags, not a real measurement
     assert(!BatteryLevel(true,1,255));
     assert(!BatteryLevel(false,1,100));
-    std::cout << "discovery and battery policies: 22 assertions passed\n";
+    // The log names what Windows answered: a refused advertisement must not read as a started one.
+    assert(AdvertisementLogLine("hid",2,0) == "hid advertising: Started (2), error Success (0)");
+    assert(AdvertisementLogLine("hid",3,2) == "hid advertising: Aborted (3), error ResourceInUse (2)");
+    assert(AdvertisementLogLine("battery",3,5) == "battery advertising: Aborted (3), error DisabledByPolicy (5)");
+    assert(AdvertisementLogLine("hid",4,0) == "hid advertising: StartedWithoutAllAdvertisementData (4), error Success (0)");
+    assert(AdvertisementLogLine("hid",9,99) == "hid advertising: unknown (9), error unknown (99)"); // values newer than this list
+    std::cout << "discovery, battery and advertising log policies: 27 assertions passed\n";
 }

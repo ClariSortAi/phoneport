@@ -5,11 +5,13 @@ PhonePort uses the PC's BLE keyboard and mouse service to control an iPhone whil
 ## Pair and connect
 
 1. Start PhonePort from the Start menu or with `phoneport --frames` (a ZIP build: `AirWindowsNative.exe --frames` in 0.3.1-rc.5 and earlier) and connect the phone through Screen Mirroring.
-2. Enable AssistiveTouch on the iPhone (Settings > Accessibility > Touch > AssistiveTouch).
-3. Click the phone button at the left of the button row. It reads **Pair Bluetooth** at first and changes as pairing goes on. In the phone's main Settings > Bluetooth screen, select the PC's Bluetooth name. Its name may differ from a renamed AirPlay receiver.
-4. Click the phone button again and choose the phone you are mirroring. Its dot turns green when the Bluetooth and AirPlay identities match. Wait for that before sending input. You choose once for each phone.
+2. On the iPhone, open **Settings > Bluetooth**. Turn Bluetooth on and leave this screen open. Click **Pair Bluetooth** in PhonePort. You have two minutes to tap the PC under **Other Devices**. Its Bluetooth name may differ from its AirPlay name. Confirm **Pair** on the iPhone and **Yes** in Windows only if the codes match.
+3. If the PC is missing or the iPhone says Connected while PhonePort waits, choose **Continue to AssistiveTouch**. Open **Settings > Accessibility > Touch > AssistiveTouch** on the iPhone. Turn on the switch and click **AssistiveTouch is on** in the guide.
+4. On that same iPhone screen, scroll down to **Pointer Devices** and tap **Devices**. If the PC is already listed, leave it paired. Otherwise, tap **Bluetooth Devices** and tap the PC’s Bluetooth name. Compare any pairing codes before approving. If discovery expired, click **Pair Bluetooth** in PhonePort and try again. Click **My PC is listed in Devices** when it appears.
+5. Choose the mirrored iPhone in the guide or phone menu if asked. Its dot turns green when the Bluetooth connection matches the mirrored phone. Wait for that before sending input. A remembered iPhone can connect automatically.
+6. Return to the main Settings screen on the iPhone. Use the PC mouse to click **General** in the picture. If it did not open, choose **No, check AssistiveTouch** to review both the switch and the device list.
 
-The first launch opens a setup guide beside the picture. It follows these steps and ticks each one off when the receiver sees it happen. Reopen it from Menu > Help > Setup guide. In 0.3.1-rc.4 and earlier, steps 3 and 4 are a **Pair Bluetooth** button, a phone list and a **Connect** button, and there is no guide.
+The guide opens on first launch. Reopen it from **Menu > Help > Setup guide**. It asks you to confirm the iPhone settings that Windows cannot see. For a picture without mouse and keyboard control, choose **Just mirror my screen**. Apple’s [pointer device guide](https://support.apple.com/en-us/111775) also shows how to connect a device.
 
 The adapter must support BLE peripheral mode. PhonePort checks this shortly after it starts; if the adapter is missing or lacks the peripheral role, the status bar and the setup guide say so before any pairing. A label saying Connected in AssistiveTouch alone does not prove that the phone subscribed to the HID reports. During the original test, pairing from the main Bluetooth settings established the encrypted link and report subscriptions.
 

@@ -26,7 +26,7 @@ struct ServerConfig {
 
 class AirPlayServer {
 public:
-    AirPlayServer() = default;
+    AirPlayServer();
     ~AirPlayServer();
     AirPlayServer(const AirPlayServer&) = delete;
     AirPlayServer& operator=(const AirPlayServer&) = delete;
