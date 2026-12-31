@@ -86,6 +86,7 @@ with zipfile.ZipFile(source) as archive:
         "app/scripts/airwindows_frames.py", "native-ble-prototype/native_hid_backend.cpp",
         "native-ble-prototype/native_hid_backend.h", "native-ble-prototype/absolute_buttons.h",
         "native-ble-prototype/discovery_window.h", "native-ble-prototype/battery_level.h",
+        "native-ble-prototype/advertisement_log.h",
         "native-ble-prototype/subscriber_selection.h", "native-ble-prototype/peer_state.h",
         "native-ble-prototype/key_strokes.h",
         "native-ble-prototype/ancs_client.cpp", "native-ble-prototype/ancs_client.h",
